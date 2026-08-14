@@ -59,13 +59,17 @@ final class MicCapture: @unchecked Sendable {
     }
 
     func stop() {
-        guard isRunning else { return }
-        isRunning = false
-        removeConfigurationObserver()
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
-        writer?.close()
-        writer = nil
+        // Serialized against rebuildEngine() — a config-change rebuild racing
+        // a concurrent stop() would otherwise tear the engine down under it.
+        rebuildQueue.sync {
+            guard isRunning else { return }
+            isRunning = false
+            removeConfigurationObserver()
+            engine.inputNode.removeTap(onBus: 0)
+            engine.stop()
+            writer?.close()
+            writer = nil
+        }
     }
 
     // MARK: - Setup

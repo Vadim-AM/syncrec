@@ -46,6 +46,7 @@ final class SystemAudioCapture: @unchecked Sendable {
     private var tapFormat: AVAudioFormat?
 
     private var writer: CAFWriter?
+    private var fileURL: URL?
     private let resampler = StreamResampler()
     private let levelMeter = LevelMeter()
     private let silenceDetector = SilenceDetector()
@@ -69,6 +70,7 @@ final class SystemAudioCapture: @unchecked Sendable {
         everReportedFirstBuffer = false
         attemptProducedBuffer = false
         watchdogFired = false
+        fileURL = url
 
         writer = try CAFWriter(url: url)
 
@@ -94,8 +96,16 @@ final class SystemAudioCapture: @unchecked Sendable {
         teardownAudioObjects()
         attemptProducedBuffer = false
         watchdogFired = false
+        // If the original start() failed, it closed the writer on its way
+        // out — recreate it here so a successful rebuild actually writes
+        // audio again, and mark the capture running so a later stop() tears
+        // the tap down instead of leaking it past the recording session.
+        if writer == nil, let fileURL {
+            writer = try CAFWriter(url: fileURL)
+        }
         try setupTapAndAggregate()
         try installIOProcAndStart()
+        isRunning = true
     }
 
     func stop() {

@@ -86,8 +86,17 @@ final class RecordingController {
 
         // startMic() already bailed the whole session back to .idle on failure.
         guard phase == .starting else { return }
+
+        // engine.start() returns before the first tap callback fires (one
+        // 4096-frame buffer ≈ 85 ms at 48 kHz), so the first buffer can't
+        // have been reported yet — wait briefly instead of failing on it.
+        let deadline = Date().addingTimeInterval(3.0)
+        while micFirstBufferAt == nil && phase == .starting && Date() < deadline {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        guard phase == .starting else { return }
         guard micFirstBufferAt != nil else {
-            lastError = "Микрофон не подтвердил первый буфер"
+            lastError = "Микрофон не подтвердил первый буфер за 3 секунды"
             await teardownFailedStart()
             return
         }
@@ -112,20 +121,29 @@ final class RecordingController {
 
         phase = .finalizing
 
-        guard let sessionFolder, let sessionBaseName,
-              let micFirstBufferAt, let systemFirstBufferAt else {
-            lastError = "Внутренняя ошибка: не хватает данных сессии для финализации"
+        guard let sessionFolder, let sessionBaseName, let micFirstBufferAt else {
+            // Nothing meaningful was captured (stopped within the first
+            // buffer's latency) — drop the session quietly.
+            if let sessionFolder {
+                try? FileManager.default.removeItem(at: sessionFolder)
+            }
             resetSessionState()
             enableSuddenTermination()
             phase = .idle
             return
         }
 
+        // The system track may never have come up (TCC denied, retries
+        // exhausted). Anchoring its offset to the mic's timestamp makes the
+        // empty/short system.caf read as plain silence — the mic take still
+        // gets saved instead of erroring out.
+        let systemAnchor = systemFirstBufferAt ?? micFirstBufferAt
+
         let input = FinalizeInput(
             micURL: sessionFolder.appendingPathComponent("mic.caf"),
             micFirstBufferAt: micFirstBufferAt,
             systemURL: sessionFolder.appendingPathComponent("system.caf"),
-            systemFirstBufferAt: systemFirstBufferAt,
+            systemFirstBufferAt: systemAnchor,
             mode: settings.outputMode,
             destinationFolder: settings.destinationFolder,
             baseName: sessionBaseName
@@ -290,6 +308,12 @@ final class RecordingController {
             guard let self, self.phase == .starting || self.phase == .recording else { return }
             do {
                 try self.systemCapture.rebuild()
+                // Setup succeeded — report the channel live again (the 2s
+                // watchdog will flip it back via onFailure if no buffers
+                // actually arrive) and let a future incident restart the
+                // backoff ladder from the top.
+                self.systemAlive = true
+                self.rebuildAttempt = 0
             } catch {
                 self.logger.warning("System rebuild attempt \(self.rebuildAttempt) failed: \(error, privacy: .public)")
                 self.scheduleSystemRebuild()

@@ -36,7 +36,7 @@ struct MenuBarView: View {
     }
 
     private var idleContent: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 4) {
             Button {
                 Task { await controller.startRecording() }
             } label: {
@@ -45,19 +45,24 @@ struct MenuBarView: View {
             }
             .controlSize(.large)
             .buttonStyle(.borderedProminent)
+            .padding(.bottom, 8)
 
             Divider()
+                .padding(.bottom, 4)
 
-            Button("Папка записей") {
+            MenuRow(title: "Папка записей", systemImage: "folder") {
                 NSWorkspace.shared.open(controller.settings.destinationFolder)
             }
 
-            Button("Настройки…") {
+            MenuRow(title: "Настройки…", systemImage: "gearshape") {
                 NSApp.activate(ignoringOtherApps: true)
                 openSettings()
             }
 
-            Button("Выйти") {
+            Divider()
+                .padding(.vertical, 4)
+
+            MenuRow(title: "Выйти", systemImage: "power") {
                 NSApp.terminate(nil)
             }
         }
@@ -108,5 +113,38 @@ struct MenuBarView: View {
     private var formattedElapsed: String {
         let total = Int(controller.elapsed)
         return String(format: "%02d:%02d", total / 60, total % 60)
+    }
+}
+
+/// Flat, full-width row styled like a native menu item: quiet by default,
+/// accent-tinted highlight with white content on hover.
+private struct MenuRow: View {
+    let title: String
+    let systemImage: String
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: systemImage)
+                    .frame(width: 16)
+                    .foregroundStyle(isHovered ? AnyShapeStyle(.white) : AnyShapeStyle(.secondary))
+                Text(title)
+                    .foregroundStyle(isHovered ? Color.white : Color.primary)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(isHovered ? Color.accentColor : Color.clear)
+        )
+        .onHover { isHovered = $0 }
     }
 }
