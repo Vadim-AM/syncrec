@@ -1,0 +1,345 @@
+import AppKit
+import Foundation
+import Observation
+
+/// Owns the whole recording session: starts/stops mic + system capture in
+/// parallel, tracks first-buffer timestamps for alignment, drives the
+/// finalize pass, and exposes UI-facing state (phase/elapsed/levels).
+@MainActor
+@Observable
+final class RecordingController {
+    private let logger = Log.logger("RecordingController")
+
+    // MARK: - UI-facing state
+
+    private(set) var phase: RecordingPhase = .idle
+    private(set) var elapsed: TimeInterval = 0
+    private(set) var micLevel: Float = 0
+    private(set) var systemLevel: Float = 0
+    private(set) var systemAlive: Bool = true
+    private(set) var isSuspectedSilent: Bool = false
+    var lastError: String?
+
+    // MARK: - Collaborators
+
+    let settings: SettingsStore
+    private let micCapture = MicCapture()
+    private let systemCapture = SystemAudioCapture()
+    private let deviceMonitor = DeviceMonitor()
+    private let notifier = RecordingNotifier()
+
+    // MARK: - Session state
+
+    private var sessionStartedAt: Date?
+    private var micFirstBufferAt: Date?
+    private var systemFirstBufferAt: Date?
+    private var sessionFolder: URL?
+    private var sessionBaseName: String?
+    private var elapsedTimer: Timer?
+    private var levelTimer: Timer?
+    private var rebuildAttempt = 0
+    private let rebuildBackoff: [TimeInterval] = [0, 0.5, 1, 2, 4]
+
+    private let micLevelBox = LevelMeter()
+    private let systemLevelBox = LevelMeter()
+
+    init(settings: SettingsStore = SettingsStore()) {
+        self.settings = settings
+        wireCallbacks()
+    }
+
+    // MARK: - Public actions
+
+    func startRecording() async {
+        guard phase == .idle else { return }
+        phase = .starting
+        lastError = nil
+        isSuspectedSilent = false
+        disableSuddenTermination()
+
+        guard await ensureMicPermission() else {
+            phase = .idle
+            enableSuddenTermination()
+            return
+        }
+
+        notifier.requestAuthorizationIfNeeded()
+
+        guard let folder = createSessionFolder() else {
+            phase = .idle
+            enableSuddenTermination()
+            return
+        }
+        sessionFolder = folder
+        sessionBaseName = FileNaming.uniqueBaseName(in: settings.destinationFolder)
+
+        micFirstBufferAt = nil
+        systemFirstBufferAt = nil
+        rebuildAttempt = 0
+
+        let micURL = folder.appendingPathComponent("mic.caf")
+        let systemURL = folder.appendingPathComponent("system.caf")
+
+        async let micStarted: Void = startMic(url: micURL)
+        async let systemStarted: Void = startSystem(url: systemURL)
+        _ = await (micStarted, systemStarted)
+
+        // startMic() already bailed the whole session back to .idle on failure.
+        guard phase == .starting else { return }
+        guard micFirstBufferAt != nil else {
+            lastError = "Микрофон не подтвердил первый буфер"
+            await teardownFailedStart()
+            return
+        }
+
+        sessionStartedAt = Date()
+        phase = .recording
+        deviceMonitor.onDefaultOutputDeviceChanged = { [weak self] in
+            Task { @MainActor in self?.handleDefaultOutputDeviceChanged() }
+        }
+        deviceMonitor.start()
+        startTimers()
+    }
+
+    func stopRecording() async {
+        guard phase == .starting || phase == .recording else { return }
+        phase = .stopping
+        stopTimers()
+        deviceMonitor.stop()
+
+        micCapture.stop()
+        systemCapture.stop()
+
+        phase = .finalizing
+
+        guard let sessionFolder, let sessionBaseName,
+              let micFirstBufferAt, let systemFirstBufferAt else {
+            lastError = "Внутренняя ошибка: не хватает данных сессии для финализации"
+            resetSessionState()
+            enableSuddenTermination()
+            phase = .idle
+            return
+        }
+
+        let input = FinalizeInput(
+            micURL: sessionFolder.appendingPathComponent("mic.caf"),
+            micFirstBufferAt: micFirstBufferAt,
+            systemURL: sessionFolder.appendingPathComponent("system.caf"),
+            systemFirstBufferAt: systemFirstBufferAt,
+            mode: settings.outputMode,
+            destinationFolder: settings.destinationFolder,
+            baseName: sessionBaseName
+        )
+
+        do {
+            let result = try await Finalizer.finalize(input)
+            notifier.notifySaved(url: result.outputURLs[0], duration: result.duration, sizeBytes: result.fileSizeBytes)
+        } catch {
+            logger.error("Finalize failed: \(error, privacy: .public)")
+            lastError = error.localizedDescription
+            notifier.notifyFinalizeFailed(micURL: input.micURL, systemURL: input.systemURL)
+        }
+
+        resetSessionState()
+        enableSuddenTermination()
+        phase = .idle
+    }
+
+    // MARK: - Start helpers
+
+    private func ensureMicPermission() async -> Bool {
+        let status = PermissionsManager.microphoneStatus
+        switch status {
+        case .authorized:
+            return true
+        case .notDetermined:
+            let granted = await PermissionsManager.requestMicrophoneAccess()
+            if !granted { lastError = PermissionsManager.microphoneDeniedHint }
+            return granted
+        case .denied, .restricted:
+            lastError = PermissionsManager.microphoneDeniedHint
+            return false
+        @unknown default:
+            lastError = PermissionsManager.microphoneDeniedHint
+            return false
+        }
+    }
+
+    private func createSessionFolder() -> URL? {
+        let sessionID = UUID()
+        let folder = FileManager.default
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("SyncRec/tmp/\(sessionID.uuidString)", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            return folder
+        } catch {
+            lastError = "Не удалось создать рабочую папку: \(error.localizedDescription)"
+            return nil
+        }
+    }
+
+    private func startMic(url: URL) async {
+        do {
+            try micCapture.start(writingTo: url, preferredDeviceUID: settings.micDeviceUID)
+        } catch {
+            lastError = error.localizedDescription
+            await teardownFailedStart()
+        }
+    }
+
+    /// System audio is non-essential: a setup failure here doesn't fail the
+    /// whole session, it just goes straight into the same retry/backoff cycle
+    /// DeviceMonitor drives — recording continues mic-only in the meantime.
+    private func startSystem(url: URL) async {
+        do {
+            try systemCapture.start(writingTo: url)
+            systemAlive = true
+        } catch {
+            logger.warning("System audio start failed, entering retry cycle: \(error, privacy: .public)")
+            systemAlive = false
+            scheduleSystemRebuild()
+        }
+    }
+
+    private func teardownFailedStart() async {
+        micCapture.stop()
+        systemCapture.stop()
+        if let sessionFolder {
+            try? FileManager.default.removeItem(at: sessionFolder)
+        }
+        resetSessionState()
+        enableSuddenTermination()
+        phase = .idle
+    }
+
+    private func resetSessionState() {
+        sessionStartedAt = nil
+        micFirstBufferAt = nil
+        systemFirstBufferAt = nil
+        sessionFolder = nil
+        sessionBaseName = nil
+        elapsed = 0
+        micLevel = 0
+        systemLevel = 0
+        isSuspectedSilent = false
+        rebuildAttempt = 0
+    }
+
+    // MARK: - Callback wiring
+
+    private func wireCallbacks() {
+        micCapture.onFirstBuffer = { [weak self] date in
+            Task { @MainActor in self?.micFirstBufferAt = date }
+        }
+        micCapture.onLevel = { [weak self] level in
+            self?.micLevelBox.setLevel(level)
+        }
+        micCapture.onFailure = { [weak self] error in
+            Task { @MainActor in self?.handleMicFailure(error) }
+        }
+
+        systemCapture.onFirstBuffer = { [weak self] date in
+            Task { @MainActor in
+                self?.systemFirstBufferAt = date
+                self?.systemAlive = true
+            }
+        }
+        systemCapture.onLevel = { [weak self] level in
+            self?.systemLevelBox.setLevel(level)
+        }
+        systemCapture.onFailure = { [weak self] error in
+            Task { @MainActor in self?.handleSystemFailure(error) }
+        }
+    }
+
+    private func handleMicFailure(_ error: Error) {
+        // Mic is the essential track — surface the error but leave the
+        // decision to stop up to the user rather than forcing a hard stop.
+        logger.error("Mic failure mid-session: \(error, privacy: .public)")
+        lastError = error.localizedDescription
+    }
+
+    private func handleSystemFailure(_ error: Error) {
+        guard phase == .recording || phase == .starting else { return }
+        logger.warning("System audio failure: \(error, privacy: .public)")
+        systemAlive = false
+        scheduleSystemRebuild()
+    }
+
+    private func handleDefaultOutputDeviceChanged() {
+        guard phase == .recording else { return }
+        logger.notice("Default output device changed, rebuilding system tap")
+        rebuildAttempt = 0
+        scheduleSystemRebuild()
+    }
+
+    /// Retries `SystemAudioCapture.rebuild()` with backoff [0, 0.5, 1, 2, 4]s.
+    /// Exhausting all attempts is not a terminal error — recording continues
+    /// mic-only and `systemAlive` stays false until the next device change.
+    private func scheduleSystemRebuild() {
+        guard phase == .starting || phase == .recording else { return }
+        guard rebuildAttempt < rebuildBackoff.count else {
+            logger.error("System audio rebuild exhausted retries, continuing mic-only")
+            systemAlive = false
+            return
+        }
+        let delay = rebuildBackoff[rebuildAttempt]
+        rebuildAttempt += 1
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.phase == .starting || self.phase == .recording else { return }
+            do {
+                try self.systemCapture.rebuild()
+            } catch {
+                self.logger.warning("System rebuild attempt \(self.rebuildAttempt) failed: \(error, privacy: .public)")
+                self.scheduleSystemRebuild()
+            }
+        }
+    }
+
+    // MARK: - Timers
+
+    private func startTimers() {
+        let elapsedTimer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.tickElapsed() }
+        }
+        RunLoop.main.add(elapsedTimer, forMode: .common)
+        self.elapsedTimer = elapsedTimer
+
+        let levelTimer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.tickLevels() }
+        }
+        RunLoop.main.add(levelTimer, forMode: .common)
+        self.levelTimer = levelTimer
+    }
+
+    private func stopTimers() {
+        elapsedTimer?.invalidate()
+        elapsedTimer = nil
+        levelTimer?.invalidate()
+        levelTimer = nil
+    }
+
+    /// Recomputed from sessionStartedAt on every tick rather than
+    /// accumulated — a stalled/late timer never drifts the displayed time.
+    private func tickElapsed() {
+        guard let sessionStartedAt else { return }
+        elapsed = Date().timeIntervalSince(sessionStartedAt)
+    }
+
+    private func tickLevels() {
+        micLevel = micLevelBox.currentLevel
+        systemLevel = systemLevelBox.currentLevel
+        isSuspectedSilent = systemCapture.isSuspectedSilent
+    }
+
+    // MARK: - Sudden termination
+
+    private func disableSuddenTermination() {
+        ProcessInfo.processInfo.disableSuddenTermination()
+    }
+
+    private func enableSuddenTermination() {
+        ProcessInfo.processInfo.enableSuddenTermination()
+    }
+}

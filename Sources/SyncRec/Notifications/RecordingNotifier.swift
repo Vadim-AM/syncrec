@@ -1,0 +1,110 @@
+import Foundation
+import UserNotifications
+
+/// Posts "recording saved" / "finalize failed" notifications. Falls back to
+/// `osascript display notification` when UNUserNotificationCenter doesn't
+/// cooperate — a known issue for ad-hoc/self-signed app bundles.
+final class RecordingNotifier: @unchecked Sendable {
+    static let savedCategoryIdentifier = "SYNCREC_SAVED"
+    static let showInFinderActionIdentifier = "SHOW_IN_FINDER"
+
+    private let logger = Log.logger("RecordingNotifier")
+    private var authorizationRequested = false
+
+    /// Requests alert+sound authorization. Safe to call repeatedly — the
+    /// system only prompts once; later calls just report current status.
+    func requestAuthorizationIfNeeded() {
+        guard !authorizationRequested else { return }
+        authorizationRequested = true
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { [weak self] _, error in
+            if let error {
+                self?.logger.warning("Notification authorization error: \(error, privacy: .public)")
+            }
+        }
+    }
+
+    func notifySaved(url: URL, duration: TimeInterval, sizeBytes: Int64) {
+        let minutes = Int(duration) / 60
+        let seconds = Int(duration) % 60
+        let megabytes = Double(sizeBytes) / 1_048_576.0
+        let body = String(format: "Длительность %02d:%02d · %.0f МБ", minutes, seconds, megabytes)
+
+        let content = UNMutableNotificationContent()
+        content.title = "SyncRec"
+        content.body = body
+        content.categoryIdentifier = Self.savedCategoryIdentifier
+        content.userInfo = ["fileURL": url.path]
+        content.sound = .default
+
+        deliver(content: content, fallbackBody: body, fallbackURL: url)
+    }
+
+    func notifyFinalizeFailed(micURL: URL, systemURL: URL) {
+        let body = "Не удалось объединить дорожки. Исходники сохранены: \(micURL.lastPathComponent), \(systemURL.lastPathComponent)"
+
+        let content = UNMutableNotificationContent()
+        content.title = "SyncRec — ошибка сохранения"
+        content.body = body
+        content.sound = .default
+
+        deliver(content: content, fallbackBody: body, fallbackURL: nil)
+    }
+
+    // MARK: -
+
+    private func deliver(content: UNMutableNotificationContent, fallbackBody: String, fallbackURL: URL?) {
+        let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+        let center = UNUserNotificationCenter.current()
+        let fallbackGuard = FallbackGuard()
+
+        center.getNotificationSettings { [weak self] settings in
+            guard settings.authorizationStatus != .authorized else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                if fallbackGuard.fireOnce() {
+                    self?.postFallback(body: fallbackBody, url: fallbackURL)
+                }
+            }
+        }
+
+        center.add(request) { [weak self] error in
+            guard let error else { return }
+            self?.logger.warning("UNUserNotificationCenter add() failed: \(error, privacy: .public)")
+            if fallbackGuard.fireOnce() {
+                self?.postFallback(body: fallbackBody, url: fallbackURL)
+            }
+        }
+    }
+
+    private func postFallback(body: String, url: URL?) {
+        var text = body
+        if let url {
+            text += " — \(url.path)"
+        }
+        let escaped = text.replacingOccurrences(of: "\"", with: "\\\"")
+        let script = "display notification \"\(escaped)\" with title \"SyncRec\""
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        process.arguments = ["-e", script]
+        do {
+            try process.run()
+        } catch {
+            logger.error("osascript fallback failed: \(error, privacy: .public)")
+        }
+    }
+}
+
+/// Thread-safe once-guard: two independent async paths (auth-status timeout,
+/// add() error) race to trigger the osascript fallback — only the first wins.
+private final class FallbackGuard: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fired = false
+
+    func fireOnce() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !fired else { return false }
+        fired = true
+        return true
+    }
+}
