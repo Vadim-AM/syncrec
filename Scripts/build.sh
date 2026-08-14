@@ -16,6 +16,7 @@ mkdir -p "$APP_DIR/Contents/Resources"
 
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/SyncRec"
 cp "Resources/Info.plist" "$APP_DIR/Contents/Info.plist"
+[ -f "Resources/AppIcon.icns" ] && cp "Resources/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 
 BUILD_VERSION="$(date +%Y%m%d.%H%M%S)"
 plutil -replace CFBundleVersion -string "$BUILD_VERSION" "$APP_DIR/Contents/Info.plist"
