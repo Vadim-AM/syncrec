@@ -43,7 +43,7 @@ struct SyncRecApp: App {
             let path = args[outputDirIndex + 1]
             let url = URL(fileURLWithPath: path, isDirectory: true)
             try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-            controller.settings.destinationFolder = url
+            controller.settings.destinationOverride = url
         }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {

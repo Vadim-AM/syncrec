@@ -23,6 +23,14 @@ final class SettingsStore {
         didSet { defaults.set(destinationFolder.path, forKey: Keys.destinationFolderPath) }
     }
 
+    /// Set only by the --smoke-test QA mode: overrides the destination for
+    /// this process without touching the persisted user setting (a smoke run
+    /// must never permanently redirect real recordings to /tmp — that
+    /// happened live on 14.08).
+    var destinationOverride: URL?
+
+    var effectiveDestinationFolder: URL { destinationOverride ?? destinationFolder }
+
     /// nil = "Авто": pick the mic of the active call at recording time
     /// (`CoreAudioUtils.autoSelectInputDevice()`), falling back to the
     /// built-in mic when nothing is running yet.

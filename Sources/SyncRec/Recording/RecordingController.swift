@@ -78,7 +78,7 @@ final class RecordingController {
             return
         }
         sessionFolder = folder
-        sessionBaseName = FileNaming.uniqueBaseName(in: settings.destinationFolder)
+        sessionBaseName = FileNaming.uniqueBaseName(in: settings.effectiveDestinationFolder)
 
         micFirstBufferAt = nil
         systemFirstBufferAt = nil
@@ -154,7 +154,7 @@ final class RecordingController {
             systemURL: sessionFolder.appendingPathComponent("system.caf"),
             systemFirstBufferAt: systemAnchor,
             mode: settings.outputMode,
-            destinationFolder: settings.destinationFolder,
+            destinationFolder: settings.effectiveDestinationFolder,
             baseName: sessionBaseName
         )
 
