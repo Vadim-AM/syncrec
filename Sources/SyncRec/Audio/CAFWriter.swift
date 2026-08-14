@@ -6,6 +6,9 @@ import AVFoundation
 /// crash mid-recording only loses whatever hasn't been written yet.
 final class CAFWriter: @unchecked Sendable {
     private let logger = Log.logger("CAFWriter")
+    // write() comes from audio callbacks; close() may come from another
+    // queue (including the force-detach timeout path) — lock every access.
+    private let lock = NSLock()
     private var file: AVAudioFile?
     let url: URL
 
@@ -20,6 +23,8 @@ final class CAFWriter: @unchecked Sendable {
     }
 
     func write(_ buffer: AVAudioPCMBuffer) {
+        lock.lock()
+        defer { lock.unlock() }
         guard let file else { return }
         do {
             try file.write(from: buffer)
@@ -30,6 +35,8 @@ final class CAFWriter: @unchecked Sendable {
 
     /// Drops the AVAudioFile reference; its deinit flushes and finalizes the header.
     func close() {
+        lock.lock()
+        defer { lock.unlock() }
         file = nil
     }
 }

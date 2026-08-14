@@ -117,8 +117,7 @@ final class RecordingController {
         stopTimers()
         deviceMonitor.stop()
 
-        micCapture.stop()
-        systemCapture.stop()
+        await stopCaptures()
 
         phase = .finalizing
 
@@ -199,9 +198,12 @@ final class RecordingController {
     }
 
     private func startMic(url: URL) async {
-        do {
-            try micCapture.start(writingTo: url, preferredDeviceUID: settings.micDeviceUID)
-        } catch {
+        let result = await withCompletionTimeout(seconds: 8, onTimeout: { [micCapture] in
+            micCapture.forceDetachWriter()
+        }) { complete in
+            micCapture.startAsync(writingTo: url, preferredDeviceUID: settings.micDeviceUID, completion: complete)
+        }
+        if case .failure(let error) = result {
             lastError = error.localizedDescription
             await teardownFailedStart()
         }
@@ -211,19 +213,45 @@ final class RecordingController {
     /// whole session, it just goes straight into the same retry/backoff cycle
     /// DeviceMonitor drives — recording continues mic-only in the meantime.
     private func startSystem(url: URL) async {
-        do {
-            try systemCapture.start(writingTo: url)
+        let result = await withCompletionTimeout(seconds: 8, onTimeout: { [systemCapture] in
+            systemCapture.forceDetachWriter()
+        }) { complete in
+            systemCapture.startAsync(writingTo: url, completion: complete)
+        }
+        switch result {
+        case .success:
             systemAlive = true
-        } catch {
+        case .failure(let error):
             logger.warning("System audio start failed, entering retry cycle: \(error, privacy: .public)")
             systemAlive = false
             scheduleSystemRebuild()
         }
     }
 
+    /// Stops both captures with a hard timeout each: a capture queue wedged
+    /// inside a HAL call must never hang the stop path — the writer is
+    /// force-closed instead so finalize gets whatever was recorded.
+    private func stopCaptures() async {
+        let micResult = await withCompletionTimeout(seconds: 5, onTimeout: { [micCapture] in
+            micCapture.forceDetachWriter()
+        }) { complete in
+            micCapture.stopAsync { complete(.success(())) }
+        }
+        if case .failure = micResult {
+            logger.error("Mic stop timed out, writer force-detached")
+        }
+        let systemResult = await withCompletionTimeout(seconds: 5, onTimeout: { [systemCapture] in
+            systemCapture.forceDetachWriter()
+        }) { complete in
+            systemCapture.stopAsync { complete(.success(())) }
+        }
+        if case .failure = systemResult {
+            logger.error("System stop timed out, writer force-detached")
+        }
+    }
+
     private func teardownFailedStart() async {
-        micCapture.stop()
-        systemCapture.stop()
+        await stopCaptures()
         if let sessionFolder {
             try? FileManager.default.removeItem(at: sessionFolder)
         }
@@ -311,17 +339,22 @@ final class RecordingController {
         rebuildAttempt += 1
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, self.phase == .starting || self.phase == .recording else { return }
-            do {
-                try self.systemCapture.rebuild()
-                // Setup succeeded — report the channel live again (the 2s
-                // watchdog will flip it back via onFailure if no buffers
-                // actually arrive) and let a future incident restart the
-                // backoff ladder from the top.
-                self.systemAlive = true
-                self.rebuildAttempt = 0
-            } catch {
-                self.logger.warning("System rebuild attempt \(self.rebuildAttempt) failed: \(error, privacy: .public)")
-                self.scheduleSystemRebuild()
+            self.systemCapture.rebuildAsync { [weak self] result in
+                Task { @MainActor in
+                    guard let self else { return }
+                    switch result {
+                    case .success:
+                        // Setup succeeded — report the channel live again (the
+                        // 2s watchdog flips it back via onFailure if no
+                        // buffers actually arrive) and restart the backoff
+                        // ladder from the top for any future incident.
+                        self.systemAlive = true
+                        self.rebuildAttempt = 0
+                    case .failure(let error):
+                        self.logger.warning("System rebuild attempt \(self.rebuildAttempt) failed: \(error, privacy: .public)")
+                        self.scheduleSystemRebuild()
+                    }
+                }
             }
         }
     }

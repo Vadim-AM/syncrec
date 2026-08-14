@@ -2,14 +2,21 @@ import AudioToolbox
 import AVFoundation
 
 /// Captures microphone input via AVAudioEngine, pinned to a specific device
-/// (built-in mic by default, or a user-chosen one), resamples to 48 kHz mono
-/// and writes through `CAFWriter`.
+/// (auto-selected call mic / built-in by default, or a user-chosen one),
+/// resamples to 48 kHz mono and writes through `CAFWriter`.
+///
+/// All state mutation happens on `workQueue`, and the public entry points
+/// are asynchronous with completions — they never block the caller.
+/// engine.start() can wedge forever inside the HAL when the TCC grant is
+/// out of sync (seen live: main thread deadlocked waiting on this queue),
+/// so callers pair these with a timeout + `forceDetachWriter()`.
 final class MicCapture: @unchecked Sendable {
     enum CaptureError: Error, LocalizedError {
         case deviceNotFound(String)
         case audioUnitUnavailable
         case deviceBindFailed(OSStatus)
         case engineStartFailed(Error)
+        case rebuildLimitReached
 
         var errorDescription: String? {
             switch self {
@@ -17,6 +24,7 @@ final class MicCapture: @unchecked Sendable {
             case .audioUnitUnavailable: return "AudioUnit входного узла недоступен"
             case .deviceBindFailed(let status): return "Не удалось привязать устройство ввода (OSStatus \(status))"
             case .engineStartFailed(let error): return "Не удалось запустить аудио-движок: \(error.localizedDescription)"
+            case .rebuildLimitReached: return "Микрофонный тракт нестабилен (лимит пересозданий исчерпан)"
             }
         }
     }
@@ -27,7 +35,7 @@ final class MicCapture: @unchecked Sendable {
     var onDeviceResolved: ((String) -> Void)?
 
     private let logger = Log.logger("MicCapture")
-    private let rebuildQueue = DispatchQueue(label: "com.syncrec.mic.rebuild")
+    private let workQueue = DispatchQueue(label: "com.syncrec.mic.work")
 
     private var engine = AVAudioEngine()
     private var writer: CAFWriter?
@@ -37,43 +45,75 @@ final class MicCapture: @unchecked Sendable {
     private var preferredDeviceUID: String?
     private var everReportedFirstBuffer = false
     private var configChangeObserver: NSObjectProtocol?
+    private var rebuildsThisSession = 0
+    private let maxRebuildsPerSession = 3
 
-    private(set) var isRunning = false
+    private let stateLock = NSLock()
+    private var _isRunning = false
 
-    func start(writingTo url: URL, preferredDeviceUID: String?) throws {
-        guard !isRunning else { return }
-        self.preferredDeviceUID = preferredDeviceUID
-        everReportedFirstBuffer = false
-
-        writer = try CAFWriter(url: url)
-
-        do {
-            try attachEngine()
-        } catch {
-            writer?.close()
-            writer = nil
-            throw error
-        }
-
-        isRunning = true
-        observeConfigurationChanges()
+    private(set) var isRunning: Bool {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _isRunning }
+        set { stateLock.lock(); _isRunning = newValue; stateLock.unlock() }
     }
 
-    func stop() {
-        // Serialized against rebuildEngine() — a config-change rebuild racing
-        // a concurrent stop() would otherwise tear the engine down under it.
-        rebuildQueue.sync {
-            guard isRunning else { return }
-            isRunning = false
-            removeConfigurationObserver()
-            engine.inputNode.removeTap(onBus: 0)
-            engine.stop()
-            writer?.close()
-            writer = nil
+    // MARK: - Public API (asynchronous, never blocks the caller)
+
+    func startAsync(
+        writingTo url: URL,
+        preferredDeviceUID: String?,
+        completion: @escaping @Sendable (Result<Void, Error>) -> Void
+    ) {
+        workQueue.async { [self] in
+            guard !isRunning else {
+                completion(.success(()))
+                return
+            }
+            self.preferredDeviceUID = preferredDeviceUID
+            everReportedFirstBuffer = false
+            rebuildsThisSession = 0
+            do {
+                writer = try CAFWriter(url: url)
+                try attachEngine()
+            } catch {
+                writer?.close()
+                writer = nil
+                completion(.failure(error))
+                return
+            }
+            isRunning = true
+            observeConfigurationChanges()
+            completion(.success(()))
         }
     }
 
-    // MARK: - Setup
+    func stopAsync(completion: @escaping @Sendable () -> Void) {
+        workQueue.async { [self] in
+            teardown()
+            completion()
+        }
+    }
+
+    /// Last-resort cleanup when stopAsync/startAsync times out (work queue
+    /// wedged inside a stuck engine.start()): closes the writer so finalize
+    /// can proceed with whatever was written. The wedged engine, if it ever
+    /// unwedges, writes into a closed writer — a guarded no-op — and the
+    /// thread is deliberately sacrificed.
+    func forceDetachWriter() {
+        isRunning = false
+        writer?.close() // CAFWriter is internally locked
+    }
+
+    // MARK: - Work-queue internals
+
+    private func teardown() {
+        guard isRunning else { return }
+        isRunning = false
+        removeConfigurationObserver()
+        engine.inputNode.removeTap(onBus: 0)
+        engine.stop()
+        writer?.close()
+        writer = nil
+    }
 
     /// nil preferredDeviceUID (Settings "Авто") или пропавший UID (устройство
     /// отключили) уходят в autoSelectInputDevice() — берём мик активного
@@ -152,7 +192,7 @@ final class MicCapture: @unchecked Sendable {
             object: engine,
             queue: nil
         ) { [weak self] _ in
-            self?.rebuildQueue.async { self?.rebuildEngine() }
+            self?.workQueue.async { self?.rebuildEngine() }
         }
     }
 
@@ -166,11 +206,24 @@ final class MicCapture: @unchecked Sendable {
     /// Route changed under us (device unplugged, sample rate renegotiated).
     /// AVAudioEngine instances can't be restarted after such a change —
     /// reusing one crashes in `installTapOnBus` — so this builds a fresh
-    /// engine, re-resolves the preferred device by UID and reinstalls the tap
-    /// on the SAME CAFWriter (the file keeps growing, it isn't recreated).
+    /// engine, re-resolves the device and reinstalls the tap on the SAME
+    /// CAFWriter (the file keeps growing, it isn't recreated).
     private func rebuildEngine() {
         guard isRunning else { return }
-        logger.notice("Audio engine configuration changed, rebuilding")
+        // Never "repair" an engine that hasn't produced a single buffer: a
+        // config change during a wedged start (TCC grant out of sync) would
+        // just wedge another engine.start() on the same HAL mutex.
+        guard everReportedFirstBuffer else {
+            logger.warning("Config change before first mic buffer — skipping rebuild")
+            return
+        }
+        guard rebuildsThisSession < maxRebuildsPerSession else {
+            logger.error("Mic rebuild limit (\(self.maxRebuildsPerSession)) reached, giving up for this session")
+            onFailure?(CaptureError.rebuildLimitReached)
+            return
+        }
+        rebuildsThisSession += 1
+        logger.notice("Audio engine configuration changed, rebuilding (attempt \(self.rebuildsThisSession))")
 
         // `object:` in addObserver is captured by value at registration time,
         // so it still points at the discarded engine after we swap it below —

@@ -39,6 +39,9 @@ final class SystemAudioCapture: @unchecked Sendable {
     // Own serial queue for the IO block — a nil queue silently fails to
     // register the block on macOS 26.
     private let ioQueue = DispatchQueue(label: "com.syncrec.systemtap.io", qos: .userInitiated)
+    // All setup/teardown runs here; public entry points are asynchronous so
+    // a wedged HAL call can never freeze the caller (the main actor).
+    private let controlQueue = DispatchQueue(label: "com.syncrec.systemtap.control")
 
     private var tapID = AudioObjectID(kAudioObjectUnknown)
     private var aggregateID = AudioObjectID(kAudioObjectUnknown)
@@ -65,7 +68,47 @@ final class SystemAudioCapture: @unchecked Sendable {
 
     var isSuspectedSilent: Bool { silenceDetector.isSuspectedSilent }
 
-    func start(writingTo url: URL) throws {
+    // MARK: - Public API (asynchronous, never blocks the caller)
+
+    func startAsync(writingTo url: URL, completion: @escaping @Sendable (Result<Void, Error>) -> Void) {
+        controlQueue.async { [self] in
+            do {
+                try startLocked(writingTo: url)
+                completion(.success(()))
+            } catch {
+                completion(.failure(error))
+            }
+        }
+    }
+
+    func stopAsync(completion: @escaping @Sendable () -> Void) {
+        controlQueue.async { [self] in
+            stopLocked()
+            completion()
+        }
+    }
+
+    func rebuildAsync(completion: @escaping @Sendable (Result<Void, Error>) -> Void) {
+        controlQueue.async { [self] in
+            do {
+                try rebuildLocked()
+                completion(.success(()))
+            } catch {
+                completion(.failure(error))
+            }
+        }
+    }
+
+    /// Last-resort cleanup when a stop/start times out (control queue wedged
+    /// inside a HAL call): closes the writer so finalize can proceed; the
+    /// wedged call, if it ever returns, writes into a closed writer (no-op).
+    func forceDetachWriter() {
+        writer?.close() // CAFWriter is internally locked
+    }
+
+    // MARK: - Control-queue internals
+
+    private func startLocked(writingTo url: URL) throws {
         guard !isRunning else { return }
         everReportedFirstBuffer = false
         attemptProducedBuffer = false
@@ -92,7 +135,7 @@ final class SystemAudioCapture: @unchecked Sendable {
     /// route changed. The `.caf` writer is NOT recreated: the same file keeps
     /// being appended to, so a successful retry just resumes writing (any gap
     /// while down is accepted, not padded).
-    func rebuild() throws {
+    private func rebuildLocked() throws {
         teardownAudioObjects()
         attemptProducedBuffer = false
         watchdogFired = false
@@ -108,7 +151,7 @@ final class SystemAudioCapture: @unchecked Sendable {
         isRunning = true
     }
 
-    func stop() {
+    private func stopLocked() {
         guard isRunning else { return }
         isRunning = false
         teardownAudioObjects()
