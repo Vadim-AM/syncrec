@@ -43,6 +43,6 @@ echo "==> launching"
 open "$APP_DST"
 
 VERSION="$(defaults read "$APP_DST/Contents/Info.plist" CFBundleVersion 2>/dev/null || echo unknown)"
-IDENTITY="$(codesign -dv "$APP_DST" 2>&1 | awk -F'=' '/^Authority=/{print $2; exit}')"
+IDENTITY="$(codesign -dvv "$APP_DST" 2>&1 | awk -F'=' '/^Authority=/{print $2; exit}')"
 [ -z "$IDENTITY" ] && IDENTITY="adhoc (-)"
 echo "==> installed SyncRec build $VERSION, identity: $IDENTITY"

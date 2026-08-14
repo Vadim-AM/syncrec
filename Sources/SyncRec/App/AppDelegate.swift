@@ -2,6 +2,14 @@ import AppKit
 import SwiftUI
 import UserNotifications
 
+/// Nonactivating panels default `canBecomeKey` to false — override so the
+/// menu content can still receive hover/click/Esc without the owning app
+/// becoming active (that's the whole point of moving off NSPopover, whose
+/// activation dance opens with a visible frame jump on Tahoe).
+final class MenuPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency UNUserNotificationCenterDelegate {
     let controller = RecordingController()
@@ -12,7 +20,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency UNUser
     // MARK: - Menu bar
 
     private var statusItem: NSStatusItem?
-    private var popover: NSPopover?
+    private var panel: MenuPanel?
+    private var panelClickMonitor: Any?
+    private var panelKeyMonitor: Any?
     private var iconTimer: Timer?
     private var didCenterSettingsWindow = false
 
@@ -58,38 +68,95 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency UNUser
 
     /// AppKit replacement for SwiftUI's `MenuBarExtra(.window)`, which never
     /// delivered right-clicks — `sendAction(on:)` below is what makes both
-    /// mouse buttons open the same popover.
+    /// mouse buttons open the same panel.
     private func setupStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = item.button {
             button.image = NSImage(systemSymbolName: "waveform.circle", accessibilityDescription: "SyncRec")
             button.target = self
-            button.action = #selector(togglePopover)
+            button.action = #selector(togglePanel)
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
         statusItem = item
 
-        let popover = NSPopover()
-        popover.behavior = .transient
-        popover.contentViewController = NSHostingController(
+        // NSPopover on Tahoe opens with a visible offset from the menu bar
+        // button — a plain nonactivating NSPanel, positioned by hand below,
+        // doesn't have that problem.
+        let panel = MenuPanel(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
+        panel.contentViewController = NSHostingController(
             rootView: MenuBarView(controller: controller, openSettingsAction: { [weak self] in self?.showSettingsWindow() })
         )
-        self.popover = popover
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.level = .statusBar
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.isReleasedWhenClosed = false
+        panel.hidesOnDeactivate = false
+        self.panel = panel
 
         startIconTimer()
     }
 
-    @objc private func togglePopover() {
-        guard let button = statusItem?.button else { return }
-        if let popover, popover.isShown {
-            popover.close()
+    @objc private func togglePanel() {
+        guard let panel else { return }
+        if panel.isVisible {
+            closePanel()
         } else {
-            popover?.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-            // Transient popovers only auto-close on outside clicks once we're
-            // the active app — without this, the click that opens the
-            // popover can end up also being read as the closing click.
-            NSApp.activate(ignoringOtherApps: true)
+            showPanel()
         }
+    }
+
+    /// Centers the panel under the status item button and clamps it to the
+    /// button's screen (8pt margin) — same math either edge of a display.
+    private func showPanel() {
+        guard let panel, let button = statusItem?.button, let buttonWindow = button.window else { return }
+        // Content is SwiftUI-sized (NSHostingController auto-syncs the
+        // window's frame to the view's ideal size); force that pass to
+        // finish before reading panel.frame so the width below is current.
+        panel.contentView?.layoutSubtreeIfNeeded()
+
+        let buttonFrame = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
+        let panelWidth = panel.frame.width
+
+        var x = buttonFrame.midX - panelWidth / 2
+        if let screenFrame = buttonWindow.screen?.visibleFrame {
+            let minX = screenFrame.minX + 8
+            let maxX = screenFrame.maxX - panelWidth - 8
+            x = min(max(x, minX), maxX)
+        }
+        let topY = buttonFrame.minY - 4
+
+        panel.setFrameTopLeftPoint(NSPoint(x: x, y: topY))
+        panel.makeKeyAndOrderFront(nil)
+        installPanelMonitors()
+    }
+
+    private func closePanel() {
+        panel?.orderOut(nil)
+        removePanelMonitors()
+    }
+
+    /// Outside click or Esc closes the panel; `resignKey` deliberately does
+    /// not — nonactivating panels lose key status very easily (e.g. Spotlight
+    /// grabbing it), and that must not be read as "user dismissed the menu".
+    private func installPanelMonitors() {
+        panelClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            Task { @MainActor in self?.closePanel() }
+        }
+        panelKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
+            guard let self else { return event }
+            guard event.keyCode == 53 else { return event }
+            self.closePanel()
+            return nil
+        }
+    }
+
+    private func removePanelMonitors() {
+        if let panelClickMonitor { NSEvent.removeMonitor(panelClickMonitor) }
+        panelClickMonitor = nil
+        if let panelKeyMonitor { NSEvent.removeMonitor(panelKeyMonitor) }
+        panelKeyMonitor = nil
     }
 
     /// Polls phase/elapsed at 1 Hz instead of observing `controller` directly:

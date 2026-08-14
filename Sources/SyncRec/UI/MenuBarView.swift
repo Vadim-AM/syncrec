@@ -1,13 +1,15 @@
 import AppKit
 import SwiftUI
 
-/// Popover content hosted by AppDelegate's NSStatusItem. idle -> start button
-/// + shortcuts; recording -> timer, level meters, stop button; other phases
-/// -> a simple status line (start/stop are momentary transitions, not
+/// Panel content hosted by AppDelegate's NSStatusItem/MenuPanel. idle -> start
+/// button + shortcuts; recording -> timer, level meters, stop button; other
+/// phases -> a simple status line (start/stop are momentary transitions, not
 /// spec'd with their own controls).
 struct MenuBarView: View {
     var controller: RecordingController
     var openSettingsAction: () -> Void
+
+    @State private var appeared = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -33,6 +35,15 @@ struct MenuBarView: View {
         }
         .padding(16)
         .frame(width: 280)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 13))
+        .clipShape(RoundedRectangle(cornerRadius: 13))
+        .scaleEffect(appeared ? 1 : 0.98)
+        .opacity(appeared ? 1 : 0)
+        .onAppear {
+            withAnimation(.easeOut(duration: 0.12)) {
+                appeared = true
+            }
+        }
     }
 
     private var idleContent: some View {
