@@ -58,6 +58,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency UNUser
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // Quit never waits on transcription — cancel before either return path.
+        controller.cancelPendingTranscription()
         guard controller.phase != .idle else { return .terminateNow }
         Task { @MainActor in
             await controller.stopRecording()

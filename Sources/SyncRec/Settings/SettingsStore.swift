@@ -23,6 +23,7 @@ final class SettingsStore {
         static let detectFromMinutes = "detectFromMinutes"
         static let detectToMinutes = "detectToMinutes"
         static let hotkeyEnabled = "hotkeyEnabled"
+        static let autoTranscribe = "autoTranscribe"
     }
 
     private let defaults: UserDefaults
@@ -84,6 +85,11 @@ final class SettingsStore {
     /// сам не знает про AppKit/Carbon.
     var onHotkeyEnabledChanged: ((Bool) -> Void)?
 
+    /// Автотранскрипт после записи (mlx-whisper через uvx).
+    var autoTranscribe: Bool {
+        didSet { defaults.set(autoTranscribe, forKey: Keys.autoTranscribe) }
+    }
+
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
 
@@ -135,6 +141,12 @@ final class SettingsStore {
             hotkeyEnabled = defaults.bool(forKey: Keys.hotkeyEnabled)
         } else {
             hotkeyEnabled = true
+        }
+
+        if defaults.object(forKey: Keys.autoTranscribe) != nil {
+            autoTranscribe = defaults.bool(forKey: Keys.autoTranscribe)
+        } else {
+            autoTranscribe = true
         }
     }
 

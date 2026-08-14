@@ -69,6 +69,18 @@ struct MenuBarView: View {
                 }
             }
 
+            if let transcribingName = controller.transcribingName {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Транскрибирую… \(transcribingName)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+            }
+
             MenuRow(title: "Папка записей", systemImage: "folder") {
                 NSWorkspace.shared.open(controller.settings.destinationFolder)
             }

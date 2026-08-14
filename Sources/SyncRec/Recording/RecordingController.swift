@@ -27,6 +27,8 @@ final class RecordingController {
     /// Последняя успешно сохранённая запись этой сессии приложения — только
     /// в памяти, не персистится и не восстанавливается между запусками.
     private(set) var lastRecording: (url: URL, duration: TimeInterval, sizeBytes: Int64)?
+    /// Имя (без расширения) файла, который сейчас транскрибируется, или nil.
+    private(set) var transcribingName: String?
     var lastError: String?
 
     // MARK: - Collaborators
@@ -37,6 +39,7 @@ final class RecordingController {
     private let deviceMonitor = DeviceMonitor()
     private let notifier = RecordingNotifier()
     private let callDetector = CallDetector()
+    private let transcriber = Transcriber()
 
     // MARK: - Session state
 
@@ -70,6 +73,7 @@ final class RecordingController {
         self.settings = settings
         wireCallbacks()
         wireCallDetector()
+        wireTranscriber()
         callDetector.start()
     }
 
@@ -189,6 +193,9 @@ final class RecordingController {
             Log.file("controller", "finalize ok: \(result.outputURLs.map(\.lastPathComponent).joined(separator: ", "))")
             notifier.notifySaved(url: result.outputURLs[0], duration: result.duration, sizeBytes: result.fileSizeBytes)
             lastRecording = (url: result.outputURLs[0], duration: result.duration, sizeBytes: result.fileSizeBytes)
+            if settings.autoTranscribe {
+                result.outputURLs.forEach { transcriber.enqueue(url: $0) }
+            }
         } catch {
             Log.file("controller", "finalize FAILED: \(error.localizedDescription)")
             lastError = error.localizedDescription
@@ -212,6 +219,12 @@ final class RecordingController {
         case .starting, .stopping, .finalizing:
             break
         }
+    }
+
+    /// Called from `applicationShouldTerminate` — Quit must not wait on a
+    /// transcription that can run for minutes.
+    func cancelPendingTranscription() {
+        transcriber.cancelAll()
     }
 
     // MARK: - Start helpers
@@ -376,6 +389,18 @@ final class RecordingController {
         }
         systemCapture.onFailure = { [weak self] error in
             Task { @MainActor in self?.handleSystemFailure(error) }
+        }
+    }
+
+    private func wireTranscriber() {
+        transcriber.onStateChange = { [weak self] name in
+            Task { @MainActor in self?.transcribingName = name }
+        }
+        transcriber.onFinished = { [weak self] _, txtURL in
+            Task { @MainActor in self?.notifier.notifyTranscriptReady(txtURL: txtURL) }
+        }
+        transcriber.onFailed = { [weak self] audioURL, reason in
+            Task { @MainActor in self?.notifier.notifyTranscriptFailed(audioURL: audioURL, reason: reason) }
         }
     }
 

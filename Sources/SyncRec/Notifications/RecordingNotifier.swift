@@ -75,6 +75,30 @@ final class RecordingNotifier: @unchecked Sendable {
         deliver(content: content, fallbackBody: body, fallbackURL: nil)
     }
 
+    func notifyTranscriptReady(txtURL: URL) {
+        let body = "Транскрипт готов — \(txtURL.lastPathComponent)"
+
+        let content = UNMutableNotificationContent()
+        content.title = "SyncRec"
+        content.body = body
+        content.categoryIdentifier = Self.savedCategoryIdentifier
+        content.userInfo = ["fileURL": txtURL.path]
+        content.sound = .default
+
+        deliver(content: content, fallbackBody: body, fallbackURL: txtURL)
+    }
+
+    func notifyTranscriptFailed(audioURL: URL, reason: String) {
+        let body = "Не удалось транскрибировать \(audioURL.lastPathComponent): \(reason)"
+
+        let content = UNMutableNotificationContent()
+        content.title = "SyncRec — ошибка транскрипции"
+        content.body = body
+        content.sound = .default
+
+        deliver(content: content, fallbackBody: body, fallbackURL: nil)
+    }
+
     // MARK: -
 
     private func deliver(content: UNMutableNotificationContent, fallbackBody: String, fallbackURL: URL?) {
