@@ -23,7 +23,9 @@ final class SettingsStore {
         didSet { defaults.set(destinationFolder.path, forKey: Keys.destinationFolderPath) }
     }
 
-    /// nil = auto-detect the built-in mic at recording time.
+    /// nil = "Авто": pick the mic of the active call at recording time
+    /// (`CoreAudioUtils.autoSelectInputDevice()`), falling back to the
+    /// built-in mic when nothing is running yet.
     var micDeviceUID: String? {
         didSet { defaults.set(micDeviceUID, forKey: Keys.micDeviceUID) }
     }

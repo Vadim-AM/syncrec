@@ -76,8 +76,39 @@ enum CoreAudioUtils {
         return id == kAudioObjectUnknown ? nil : id
     }
 
+    /// `kAudioHardwarePropertyDefaultInputDevice` — the system-wide default
+    /// input device (matches Sound settings "Input"), used as a tie-breaker
+    /// by `autoSelectInputDevice()`.
+    static func defaultInputDeviceID() -> AudioDeviceID? {
+        let id: AudioDeviceID = readAudioObjectProperty(
+            AudioObjectID(kAudioObjectSystemObject),
+            selector: kAudioHardwarePropertyDefaultInputDevice,
+            defaultValue: AudioDeviceID(kAudioObjectUnknown)
+        )
+        return id == kAudioObjectUnknown ? nil : id
+    }
+
     static func deviceUID(_ id: AudioDeviceID) -> String? {
         readString(id, selector: kAudioDevicePropertyDeviceUID)
+    }
+
+    /// `kAudioObjectPropertyName` — human-readable device name shown in the
+    /// Settings picker and, once resolved, under the mic level meter.
+    static func deviceName(_ id: AudioDeviceID) -> String? {
+        readString(id, selector: kAudioObjectPropertyName)
+    }
+
+    static func transportType(_ id: AudioDeviceID) -> UInt32 {
+        readAudioObjectProperty(id, selector: kAudioDevicePropertyTransportType, defaultValue: 0)
+    }
+
+    /// `kAudioDevicePropertyDeviceIsRunningSomewhere` — true while some
+    /// process (ours or anyone else's, e.g. Discord/Zoom/Teams) has this
+    /// device open. On a live call this is how we spot the mic the user is
+    /// actually talking into.
+    static func isRunningSomewhere(_ id: AudioDeviceID) -> Bool {
+        let value: UInt32 = readAudioObjectProperty(id, selector: kAudioDevicePropertyDeviceIsRunningSomewhere, defaultValue: 0)
+        return value != 0
     }
 
     /// Translates a persistent device UID back to a live AudioDeviceID via
@@ -118,8 +149,7 @@ enum CoreAudioUtils {
     /// streams — the Mac's internal microphone.
     static func findBuiltInInputDevice() -> (id: AudioDeviceID, uid: String)? {
         for id in allDeviceIDs() {
-            let transportType: UInt32 = readAudioObjectProperty(id, selector: kAudioDevicePropertyTransportType, defaultValue: 0)
-            guard transportType == kAudioDeviceTransportTypeBuiltIn else { continue }
+            guard transportType(id) == kAudioDeviceTransportTypeBuiltIn else { continue }
             guard hasInputStreams(id) else { continue }
             guard let uid = deviceUID(id) else { continue }
             return (id, uid)
@@ -131,8 +161,80 @@ enum CoreAudioUtils {
     static func listInputDevices() -> [(id: AudioDeviceID, uid: String, name: String)] {
         allDeviceIDs().compactMap { id in
             guard hasInputStreams(id), let uid = deviceUID(id) else { return nil }
-            let name = readString(id, selector: kAudioObjectPropertyName) ?? "Unknown"
-            return (id, uid, name)
+            return (id, uid, deviceName(id) ?? "Unknown")
         }
+    }
+
+    /// Transport types excluded from auto-selection candidates:
+    /// - `Aggregate` — our own private tap-aggregate (`SystemAudioCapture`)
+    ///   exposes an input stream and can be running; without this exclusion
+    ///   auto-select could pick up its own system-audio tap as "the mic".
+    /// - `Virtual` — software loopback devices, never a real microphone.
+    /// - `ContinuityCaptureWired`/`ContinuityCaptureWireless` — iPhone/iPad
+    ///   used as a mic via Continuity Camera. Confirmed present in the
+    ///   CoreAudio SDK headers (AudioHardwareBase.h), so no name-based
+    ///   ("iPhone"/"iPad" in kAudioObjectPropertyName) fallback is needed.
+    private static func isExcludedFromAutoSelect(_ transport: UInt32) -> Bool {
+        switch transport {
+        case kAudioDeviceTransportTypeAggregate,
+             kAudioDeviceTransportTypeVirtual,
+             kAudioDeviceTransportTypeContinuityCaptureWired,
+             kAudioDeviceTransportTypeContinuityCaptureWireless:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Picks the microphone the user is actually talking into, for
+    /// `micDeviceUID == nil` ("Авто"). Ladder:
+    ///
+    /// 1. Candidates = devices with input streams, minus excluded transports
+    ///    (see `isExcludedFromAutoSelect`).
+    /// 2. Among candidates, devices reported `IsRunningSomewhere` are
+    ///    actively captured right now — on a live call that's the mic
+    ///    selected in Discord/Zoom/the Телемост tab.
+    ///    - Exactly one running -> it.
+    ///    - Several running -> prefer the system default input if it's one
+    ///      of them, else the built-in mic if it's one of them, else the
+    ///      first running device.
+    /// 3. Nobody running (recording started before the call rang in) ->
+    ///    built-in mic. Deliberately NOT the default input here: default
+    ///    could be an AirPods mic, and grabbing a Bluetooth mic alone forces
+    ///    the AirPods A2DP->HFP handoff, degrading the whole system's audio
+    ///    quality. Once a call is live, HFP is already engaged by the call
+    ///    itself, so step 2 doesn't have this problem.
+    /// 4. No built-in mic (unusual hardware) -> default input if it's a
+    ///    candidate, else the first candidate, else nil.
+    static func autoSelectInputDevice() -> (id: AudioDeviceID, uid: String, name: String)? {
+        let candidates = allDeviceIDs().filter { hasInputStreams($0) && !isExcludedFromAutoSelect(transportType($0)) }
+        guard !candidates.isEmpty else { return nil }
+
+        func describe(_ id: AudioDeviceID) -> (id: AudioDeviceID, uid: String, name: String)? {
+            guard let uid = deviceUID(id) else { return nil }
+            return (id, uid, deviceName(id) ?? "Unknown")
+        }
+
+        let running = candidates.filter(isRunningSomewhere)
+        if running.count == 1 {
+            return describe(running[0])
+        }
+        if running.count > 1 {
+            if let defaultID = defaultInputDeviceID(), running.contains(defaultID) {
+                return describe(defaultID)
+            }
+            if let builtIn = findBuiltInInputDevice(), running.contains(builtIn.id) {
+                return describe(builtIn.id)
+            }
+            return describe(running[0])
+        }
+
+        if let builtIn = findBuiltInInputDevice() {
+            return describe(builtIn.id)
+        }
+        if let defaultID = defaultInputDeviceID(), candidates.contains(defaultID) {
+            return describe(defaultID)
+        }
+        return describe(candidates[0])
     }
 }

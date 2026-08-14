@@ -36,7 +36,7 @@ struct SettingsView: View {
                 get: { settings.micDeviceUID ?? "" },
                 set: { settings.micDeviceUID = $0.isEmpty ? nil : $0 }
             )) {
-                Text("Встроенный (авто)").tag("")
+                Text("Авто — микрофон активного звонка, иначе встроенный").tag("")
                 ForEach(inputDevices, id: \.uid) { device in
                     Text(device.name).tag(device.uid)
                 }

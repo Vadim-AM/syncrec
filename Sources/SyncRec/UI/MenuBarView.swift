@@ -76,6 +76,9 @@ struct MenuBarView: View {
                 .frame(maxWidth: .infinity, alignment: .center)
 
             LevelMeterView(label: "Микрофон", level: controller.micLevel)
+            if let name = controller.currentMicName {
+                Text(name).font(.caption2).foregroundStyle(.tertiary)
+            }
             LevelMeterView(label: "Собеседники", level: controller.systemLevel)
 
             if !controller.systemAlive {

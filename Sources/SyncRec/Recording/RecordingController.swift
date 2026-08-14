@@ -18,6 +18,7 @@ final class RecordingController {
     private(set) var systemLevel: Float = 0
     private(set) var systemAlive: Bool = true
     private(set) var isSuspectedSilent: Bool = false
+    private(set) var currentMicName: String?
     var lastError: String?
 
     // MARK: - Collaborators
@@ -241,6 +242,7 @@ final class RecordingController {
         micLevel = 0
         systemLevel = 0
         isSuspectedSilent = false
+        currentMicName = nil
         rebuildAttempt = 0
     }
 
@@ -255,6 +257,9 @@ final class RecordingController {
         }
         micCapture.onFailure = { [weak self] error in
             Task { @MainActor in self?.handleMicFailure(error) }
+        }
+        micCapture.onDeviceResolved = { [weak self] name in
+            Task { @MainActor in self?.currentMicName = name }
         }
 
         systemCapture.onFirstBuffer = { [weak self] date in

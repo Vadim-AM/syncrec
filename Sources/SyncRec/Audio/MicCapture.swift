@@ -24,6 +24,7 @@ final class MicCapture: @unchecked Sendable {
     var onLevel: ((Float) -> Void)?
     var onFirstBuffer: ((Date) -> Void)?
     var onFailure: ((Error) -> Void)?
+    var onDeviceResolved: ((String) -> Void)?
 
     private let logger = Log.logger("MicCapture")
     private let rebuildQueue = DispatchQueue(label: "com.syncrec.mic.rebuild")
@@ -74,9 +75,19 @@ final class MicCapture: @unchecked Sendable {
 
     // MARK: - Setup
 
+    /// nil preferredDeviceUID (Settings "Авто") или пропавший UID (устройство
+    /// отключили) уходят в autoSelectInputDevice() — берём мик активного
+    /// звонка, иначе встроенный. Ошибка бросается, только если вообще нечего
+    /// открыть.
     private func resolveDevice() throws -> (id: AudioDeviceID, uid: String) {
-        if let preferredDeviceUID, let id = CoreAudioUtils.deviceID(forUID: preferredDeviceUID) {
-            return (id, preferredDeviceUID)
+        if let preferredDeviceUID {
+            if let id = CoreAudioUtils.deviceID(forUID: preferredDeviceUID) {
+                return (id, preferredDeviceUID)
+            }
+            logger.warning("Preferred mic UID unavailable (device unplugged?), falling back to auto-select: \(preferredDeviceUID, privacy: .public)")
+        }
+        if let auto = CoreAudioUtils.autoSelectInputDevice() {
+            return (auto.id, auto.uid)
         }
         if let builtIn = CoreAudioUtils.findBuiltInInputDevice() {
             return builtIn
@@ -118,6 +129,8 @@ final class MicCapture: @unchecked Sendable {
             input.removeTap(onBus: 0)
             throw CaptureError.engineStartFailed(error)
         }
+
+        onDeviceResolved?(CoreAudioUtils.deviceName(device.id) ?? device.uid)
     }
 
     private func handleBuffer(_ buffer: AVAudioPCMBuffer) {
