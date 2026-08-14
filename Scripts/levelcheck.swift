@@ -70,9 +70,13 @@ guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunkSize)
 }
 
 while true {
+    if audioFile.framePosition >= audioFile.length { break }
     do {
         try audioFile.read(into: buffer, frameCount: chunkSize)
     } catch {
+        // Compressed files can throw at EOF instead of returning 0 frames —
+        // treat any read error past the first frame as end-of-file.
+        if totalFrames > 0 { break }
         fail("read error: \(error)")
     }
     let frames = Int(buffer.frameLength)

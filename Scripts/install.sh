@@ -30,6 +30,15 @@ rm -rf "$APP_DST"
 ditto "$APP_SRC" "$APP_DST"
 xattr -dr com.apple.quarantine "$APP_DST" || true
 
+# Ad-hoc signatures get a new cdhash on every rebuild; instead of re-prompting,
+# TCC may then SILENTLY deny mic/system-audio (recordings come out empty).
+# Resetting guarantees fresh permission prompts on the next record start.
+# Remove this once builds are signed with a stable SIGN_IDENTITY certificate.
+if codesign -dv "$APP_DST" 2>&1 | grep -q 'Signature=adhoc'; then
+    echo "==> ad-hoc signature: resetting TCC grants (fresh prompts on next record)"
+    tccutil reset All com.syncrec.app >/dev/null 2>&1 || true
+fi
+
 echo "==> launching"
 open "$APP_DST"
 

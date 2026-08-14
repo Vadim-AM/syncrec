@@ -223,6 +223,10 @@ private final class OffsetPaddedReader {
         self.file = file
         self.format = file.processingFormat
         self.remainingLeadSilence = leadingSilenceFrames
+        // An empty track (e.g. the system tap never came up — TCC denied) is
+        // legitimate: reading from a zero-length AAC CAF throws instead of
+        // returning 0 frames, so never even try.
+        self.isExhausted = file.length == 0
     }
 
     /// Returns exactly `count` mono frames: silence, then real audio, then
@@ -247,20 +251,33 @@ private final class OffsetPaddedReader {
         }
 
         if written < count && !isExhausted {
-            let toRead = count - written
-            guard let readBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: toRead) else {
-                throw FinalizerError.bufferAllocationFailed
-            }
-            try file.read(into: readBuffer, frameCount: toRead)
-            let gotFrames = readBuffer.frameLength
-            if gotFrames > 0, let srcData = readBuffer.floatChannelData, let dstData = out.floatChannelData {
-                for ch in 0..<Int(format.channelCount) {
-                    (dstData[ch] + Int(written)).update(from: srcData[ch], count: Int(gotFrames))
-                }
-            }
-            written += gotFrames
-            if gotFrames < toRead {
+            let remaining = file.length - file.framePosition
+            let toRead = min(count - written, AVAudioFrameCount(max(0, remaining)))
+            if toRead == 0 {
                 isExhausted = true
+            } else {
+                guard let readBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: toRead) else {
+                    throw FinalizerError.bufferAllocationFailed
+                }
+                do {
+                    try file.read(into: readBuffer, frameCount: toRead)
+                } catch {
+                    // Compressed sources can throw at/near EOF instead of
+                    // returning short — degrade this track to silence rather
+                    // than failing the whole finalize pass (the other track
+                    // may be the user's only copy of the meeting).
+                    isExhausted = true
+                }
+                let gotFrames = readBuffer.frameLength
+                if !isExhausted, gotFrames > 0, let srcData = readBuffer.floatChannelData, let dstData = out.floatChannelData {
+                    for ch in 0..<Int(format.channelCount) {
+                        (dstData[ch] + Int(written)).update(from: srcData[ch], count: Int(gotFrames))
+                    }
+                    written += gotFrames
+                }
+                if gotFrames < toRead {
+                    isExhausted = true
+                }
             }
         }
         // [written, count) stays zeroed — EOF padding or nothing more needed.
