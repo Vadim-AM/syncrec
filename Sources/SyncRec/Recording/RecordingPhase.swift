@@ -1,7 +1,7 @@
 import Foundation
 
-/// Recording state machine. UI (StatusBarLabel, MenuBarView) switches on this
-/// directly instead of tracking booleans.
+/// Recording state machine. UI (AppDelegate's status item, MenuBarView)
+/// switches on this directly instead of tracking booleans.
 enum RecordingPhase: Equatable {
     case idle
     case starting

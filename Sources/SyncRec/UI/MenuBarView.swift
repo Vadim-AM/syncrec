@@ -1,13 +1,13 @@
 import AppKit
 import SwiftUI
 
-/// MenuBarExtra content (`.window` style). idle -> start button + shortcuts;
-/// recording -> timer, level meters, stop button; other phases -> a simple
-/// status line (start/stop are momentary transitions, not spec'd with their
-/// own controls).
+/// Popover content hosted by AppDelegate's NSStatusItem. idle -> start button
+/// + shortcuts; recording -> timer, level meters, stop button; other phases
+/// -> a simple status line (start/stop are momentary transitions, not
+/// spec'd with their own controls).
 struct MenuBarView: View {
     var controller: RecordingController
-    @Environment(\.openSettings) private var openSettings
+    var openSettingsAction: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -56,8 +56,7 @@ struct MenuBarView: View {
             }
 
             MenuRow(title: "Настройки…", systemImage: "gearshape") {
-                NSApp.activate(ignoringOtherApps: true)
-                openSettings()
+                openSettingsAction()
             }
 
             Divider()
