@@ -1,11 +1,14 @@
 import AppKit
 import CoreAudio
+import ServiceManagement
 import SwiftUI
 
 struct SettingsView: View {
     var settings: SettingsStore
     @State private var folderError: String?
     @State private var inputDevices: [(id: AudioDeviceID, uid: String, name: String)] = []
+    @State private var launchAtLoginEnabled = SMAppService.mainApp.status == .enabled
+    @State private var launchAtLoginError: String?
 
     var body: some View {
         Form {
@@ -41,10 +44,80 @@ struct SettingsView: View {
                     Text(device.name).tag(device.uid)
                 }
             }
+
+            Section("Автодетект звонков") {
+                Picker("Режим", selection: Binding(
+                    get: { settings.callDetectMode },
+                    set: { settings.callDetectMode = $0 }
+                )) {
+                    Text("Выключен").tag(CallDetectMode.off)
+                    Text("Спрашивать уведомлением").tag(CallDetectMode.ask)
+                    Text("Записывать автоматически").tag(CallDetectMode.auto)
+                }
+                .pickerStyle(.radioGroup)
+
+                Toggle("Только по будням", isOn: Binding(
+                    get: { settings.detectWeekdaysOnly },
+                    set: { settings.detectWeekdaysOnly = $0 }
+                ))
+
+                DatePicker("с", selection: Binding(
+                    get: { Self.date(fromMinutes: settings.detectFromMinutes) },
+                    set: { settings.detectFromMinutes = Self.minutes(from: $0) }
+                ), displayedComponents: .hourAndMinute)
+
+                DatePicker("до", selection: Binding(
+                    get: { Self.date(fromMinutes: settings.detectToMinutes) },
+                    set: { settings.detectToMinutes = Self.minutes(from: $0) }
+                ), displayedComponents: .hourAndMinute)
+
+                Toggle("Запускать при входе в систему", isOn: Binding(
+                    get: { launchAtLoginEnabled },
+                    set: { toggleLaunchAtLogin($0) }
+                ))
+                if let launchAtLoginError {
+                    Text(launchAtLoginError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            }
         }
         .padding(20)
         .frame(width: 420)
-        .onAppear { inputDevices = CoreAudioUtils.listInputDevices() }
+        .onAppear {
+            inputDevices = CoreAudioUtils.listInputDevices()
+            launchAtLoginEnabled = SMAppService.mainApp.status == .enabled
+        }
+    }
+
+    /// Toggles the login item via `SMAppService.mainApp` — the no-helper
+    /// login-item API (macOS 13+). Failures are shown inline, never crash.
+    private func toggleLaunchAtLogin(_ enabled: Bool) {
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+            launchAtLoginError = nil
+        } catch {
+            launchAtLoginError = "Не удалось изменить автозапуск: \(error.localizedDescription)"
+        }
+        launchAtLoginEnabled = SMAppService.mainApp.status == .enabled
+    }
+
+    /// Minutes-since-midnight <-> Date conversions for the "с"/"до"
+    /// DatePickers — only hour/minute matter, the calendar day is irrelevant.
+    private static func date(fromMinutes minutes: Int) -> Date {
+        var components = DateComponents()
+        components.hour = minutes / 60
+        components.minute = minutes % 60
+        return Calendar.current.date(from: components) ?? Date()
+    }
+
+    private static func minutes(from date: Date) -> Int {
+        let components = Calendar.current.dateComponents([.hour, .minute], from: date)
+        return (components.hour ?? 0) * 60 + (components.minute ?? 0)
     }
 
     /// Fails fast on an unwritable destination (probe file write+delete)

@@ -7,6 +7,8 @@ import UserNotifications
 final class RecordingNotifier: @unchecked Sendable {
     static let savedCategoryIdentifier = "SYNCREC_SAVED"
     static let showInFinderActionIdentifier = "SHOW_IN_FINDER"
+    static let callCategoryIdentifier = "SYNCREC_CALL"
+    static let startRecordingActionIdentifier = "START_RECORDING"
 
     private let logger = Log.logger("RecordingNotifier")
     private var authorizationRequested = false
@@ -44,6 +46,29 @@ final class RecordingNotifier: @unchecked Sendable {
 
         let content = UNMutableNotificationContent()
         content.title = "SyncRec — ошибка сохранения"
+        content.body = body
+        content.sound = .default
+
+        deliver(content: content, fallbackBody: body, fallbackURL: nil)
+    }
+
+    func notifyCallDetected(appName: String?) {
+        let body = appName.map { "Похоже, идёт звонок в \($0) — записать?" } ?? "Похоже, идёт звонок — записать?"
+
+        let content = UNMutableNotificationContent()
+        content.title = "SyncRec"
+        content.body = body
+        content.categoryIdentifier = Self.callCategoryIdentifier
+        content.sound = .default
+
+        deliver(content: content, fallbackBody: body, fallbackURL: nil)
+    }
+
+    func notifyAutoRecordStarted(appName: String?) {
+        let body = appName.map { "Запись звонка началась — \($0)" } ?? "Запись звонка началась"
+
+        let content = UNMutableNotificationContent()
+        content.title = "SyncRec"
         content.body = body
         content.sound = .default
 

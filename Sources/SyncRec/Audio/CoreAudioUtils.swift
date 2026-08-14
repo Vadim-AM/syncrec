@@ -1,3 +1,4 @@
+import AppKit
 import CoreAudio
 import Foundation
 
@@ -236,5 +237,56 @@ enum CoreAudioUtils {
             return describe(defaultID)
         }
         return describe(candidates[0])
+    }
+
+    // MARK: - Process objects (call detection)
+
+    /// `kAudioHardwarePropertyProcessObjectList` on the system object — every
+    /// client process (ours and everyone else's) currently connected to the
+    /// HAL, as AudioObjectIDs of the Process class (macOS 14.4+).
+    private static func processObjectIDs() -> [AudioObjectID] {
+        readAudioObjectIDArray(AudioObjectID(kAudioObjectSystemObject), selector: kAudioHardwarePropertyProcessObjectList)
+    }
+
+    private static func processPID(_ id: AudioObjectID) -> pid_t {
+        readAudioObjectProperty(id, selector: kAudioProcessPropertyPID, defaultValue: pid_t(0))
+    }
+
+    private static func processBundleID(_ id: AudioObjectID) -> String? {
+        readString(id, selector: kAudioProcessPropertyBundleID)
+    }
+
+    /// `kAudioProcessPropertyIsRunningInput` — true while this process has at
+    /// least one active input stream, regardless of which device it's using.
+    private static func processIsRunningInput(_ id: AudioObjectID) -> Bool {
+        let value: UInt32 = readAudioObjectProperty(id, selector: kAudioProcessPropertyIsRunningInput, defaultValue: 0)
+        return value != 0
+    }
+
+    /// Client processes (excluding SyncRec itself) actively capturing
+    /// microphone input right now, via Core Audio process objects. Used by
+    /// `CallDetector` to spot a live call — unlike device-level
+    /// `isRunningSomewhere`, this stays accurate even while SyncRec's own
+    /// recording already holds the same input device open.
+    static func activeInputProcesses() -> [(pid: pid_t, bundleID: String?)] {
+        let ownPID = getpid()
+        return processObjectIDs().compactMap { id in
+            let pid = processPID(id)
+            guard pid != 0, pid != ownPID else { return nil }
+            guard processIsRunningInput(id) else { return nil }
+            return (pid, processBundleID(id))
+        }
+    }
+
+    /// Best-effort human-readable app name for a detected call: the running
+    /// application's localized name if we can resolve the PID, else the last
+    /// dot-separated component of the bundle ID (e.g. "zoom.us" from
+    /// "us.zoom.xos").
+    static func appName(forPID pid: pid_t, bundleID: String?) -> String? {
+        if let app = NSRunningApplication(processIdentifier: pid), let name = app.localizedName {
+            return name
+        }
+        guard let bundleID, let last = bundleID.split(separator: ".").last else { return nil }
+        return String(last)
     }
 }

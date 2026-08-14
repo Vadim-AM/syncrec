@@ -145,13 +145,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency UNUser
             title: "Показать в Finder",
             options: [.foreground]
         )
-        let category = UNNotificationCategory(
+        let savedCategory = UNNotificationCategory(
             identifier: RecordingNotifier.savedCategoryIdentifier,
             actions: [showInFinder],
             intentIdentifiers: [],
             options: []
         )
-        UNUserNotificationCenter.current().setNotificationCategories([category])
+
+        // No .foreground here — starting a background recording doesn't need
+        // to bring anything forward, SyncRec is already running as an
+        // accessory app.
+        let startRecording = UNNotificationAction(
+            identifier: RecordingNotifier.startRecordingActionIdentifier,
+            title: "Записать",
+            options: []
+        )
+        let callCategory = UNNotificationCategory(
+            identifier: RecordingNotifier.callCategoryIdentifier,
+            actions: [startRecording],
+            intentIdentifiers: [],
+            options: []
+        )
+
+        UNUserNotificationCenter.current().setNotificationCategories([savedCategory, callCategory])
     }
 
     func userNotificationCenter(
@@ -168,8 +184,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency UNUser
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
         let isShowAction = response.actionIdentifier == RecordingNotifier.showInFinderActionIdentifier
+        let isStartRecordingAction = response.actionIdentifier == RecordingNotifier.startRecordingActionIdentifier
         let isDefaultTap = response.actionIdentifier == UNNotificationDefaultActionIdentifier
-        if isShowAction || isDefaultTap,
+        let isCallCategory = response.notification.request.content.categoryIdentifier == RecordingNotifier.callCategoryIdentifier
+
+        if isStartRecordingAction || (isCallCategory && isDefaultTap) {
+            Task { @MainActor in
+                await controller.startRecording(startedByDetector: true)
+            }
+        } else if isShowAction || isDefaultTap,
            let path = response.notification.request.content.userInfo["fileURL"] as? String {
             let url = URL(fileURLWithPath: path)
             NSWorkspace.shared.activateFileViewerSelecting([url])

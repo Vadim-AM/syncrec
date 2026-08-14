@@ -65,7 +65,33 @@ struct MenuBarView: View {
             MenuRow(title: "Выйти", systemImage: "power") {
                 NSApp.terminate(nil)
             }
+
+            Text(detectStatusLine)
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+                .padding(.top, 4)
         }
+    }
+
+    /// «Автодетект: выключен» / «…спрашивать · буд 09:00–18:00» /
+    /// «…записывать · ежедневно 08:00–20:00», плюс « (сейчас вне окна)»,
+    /// если режим включён, но текущее время вне расписания.
+    private var detectStatusLine: String {
+        let settings = controller.settings
+        guard settings.callDetectMode != .off else { return "Автодетект: выключен" }
+
+        let schedule = settings.detectWeekdaysOnly ? "буд" : "ежедневно"
+        let range = String(
+            format: "%02d:%02d–%02d:%02d",
+            settings.detectFromMinutes / 60, settings.detectFromMinutes % 60,
+            settings.detectToMinutes / 60, settings.detectToMinutes % 60
+        )
+        let verb = settings.callDetectMode == .ask ? "спрашивать" : "записывать"
+        var line = "Автодетект: \(verb) · \(schedule) \(range)"
+        if !settings.isWithinDetectionWindow() {
+            line += " (сейчас вне окна)"
+        }
+        return line
     }
 
     private var recordingContent: some View {

@@ -30,6 +30,7 @@ final class RecordingController {
     private let systemCapture = SystemAudioCapture()
     private let deviceMonitor = DeviceMonitor()
     private let notifier = RecordingNotifier()
+    private let callDetector = CallDetector()
 
     // MARK: - Session state
 
@@ -43,19 +44,30 @@ final class RecordingController {
     private var rebuildAttempt = 0
     private let rebuildBackoff: [TimeInterval] = [0, 0.5, 1, 2, 4]
 
+    /// Whether the *current* recording session was started by `CallDetector`
+    /// (as opposed to a manual button press) — gates the auto-stop-on-call-end
+    /// behavior in `handleCallEnded()`.
+    private var sessionStartedByDetector = false
+    /// Latches once per detected call so `.ask`/`.auto` fire exactly once per
+    /// call, reset back to false the moment `CallDetector` reports the call over.
+    private var handledCurrentCall = false
+
     private let micLevelBox = LevelMeter()
     private let systemLevelBox = LevelMeter()
 
     init(settings: SettingsStore = SettingsStore()) {
         self.settings = settings
         wireCallbacks()
+        wireCallDetector()
+        callDetector.start()
     }
 
     // MARK: - Public actions
 
-    func startRecording() async {
-        Log.file("controller", "startRecording requested (phase=\(String(describing: phase)))")
+    func startRecording(startedByDetector: Bool = false) async {
+        Log.file("controller", "startRecording requested (phase=\(String(describing: phase)), startedByDetector=\(startedByDetector))")
         guard phase == .idle else { return }
+        sessionStartedByDetector = startedByDetector
         phase = .starting
         lastError = nil
         isSuspectedSilent = false
@@ -304,6 +316,7 @@ final class RecordingController {
         isSuspectedSilent = false
         currentMicName = nil
         rebuildAttempt = 0
+        sessionStartedByDetector = false
     }
 
     // MARK: - Callback wiring
@@ -389,6 +402,48 @@ final class RecordingController {
                 }
             }
         }
+    }
+
+    // MARK: - Call detection
+
+    private func wireCallDetector() {
+        callDetector.onCallStarted = { [weak self] appName in
+            Task { @MainActor in await self?.handleCallStarted(appName: appName) }
+        }
+        callDetector.onCallEnded = { [weak self] in
+            Task { @MainActor in await self?.handleCallEnded() }
+        }
+    }
+
+    private func handleCallStarted(appName: String?) async {
+        guard settings.callDetectMode != .off else { return }
+        guard settings.isWithinDetectionWindow() else { return }
+        guard phase == .idle else { return }
+        guard !handledCurrentCall else { return }
+        handledCurrentCall = true
+        Log.file("controller", "call detected, mode=\(settings.callDetectMode.rawValue) app=\(appName ?? "?")")
+        switch settings.callDetectMode {
+        case .off:
+            break
+        case .ask:
+            notifier.notifyCallDetected(appName: appName)
+        case .auto:
+            await startRecording(startedByDetector: true)
+            // Start can fail (permission denied, session folder unwritable,
+            // mic first-buffer timeout, ...) and fall back to .idle — don't
+            // claim a recording started when it didn't; the failure is
+            // already surfaced via lastError / the trace log.
+            if phase == .recording {
+                notifier.notifyAutoRecordStarted(appName: appName)
+            }
+        }
+    }
+
+    private func handleCallEnded() async {
+        handledCurrentCall = false
+        guard phase == .recording, sessionStartedByDetector else { return }
+        Log.file("controller", "call ended, auto-stopping detector-started session")
+        await stopRecording()
     }
 
     // MARK: - Timers
