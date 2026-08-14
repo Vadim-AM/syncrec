@@ -1,11 +1,52 @@
+import Foundation
 import OSLog
 
 /// Factory for subsystem-scoped loggers. One subsystem for the whole app so
 /// `log show --predicate 'subsystem == "com.syncrec.app"'` catches everything.
+///
+/// Additionally mirrors key events into a plain text file — on this machine
+/// `log show` returns nothing for this process (cause unknown), which made
+/// live incidents undebuggable. The file is tiny, append-only and survives
+/// crashes: ~/Library/Application Support/SyncRec/syncrec.log
 enum Log {
     static let subsystem = "com.syncrec.app"
 
     static func logger(_ category: String) -> Logger {
         Logger(subsystem: subsystem, category: category)
+    }
+
+    private static let fileLock = NSLock()
+
+    private static let fileURL: URL = {
+        let dir = FileManager.default
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("SyncRec", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("syncrec.log")
+    }()
+
+    private static let timestampFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        return formatter
+    }()
+
+    /// Appends one line to the trace file (and echoes to os_log). Never
+    /// throws, never blocks meaningfully — safe from any thread.
+    static func file(_ category: String, _ message: String) {
+        logger(category).notice("\(message, privacy: .public)")
+        let line = "\(timestampFormatter.string(from: Date())) [\(category)] \(message)\n"
+        guard let data = line.data(using: .utf8) else { return }
+        fileLock.lock()
+        defer { fileLock.unlock() }
+        if !FileManager.default.fileExists(atPath: fileURL.path) {
+            FileManager.default.createFile(atPath: fileURL.path, contents: nil)
+        }
+        if let handle = try? FileHandle(forWritingTo: fileURL) {
+            defer { try? handle.close() }
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: data)
+        }
     }
 }

@@ -9,6 +9,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency UNUser
     private var sigintSource: DispatchSourceSignal?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+        Log.file("app", "launched, build \(build), args: \(CommandLine.arguments.dropFirst().joined(separator: " "))")
         // Defensive: LSUIElement already makes us an accessory app, but set
         // it explicitly in case the bundle's Info.plist gets stripped or
         // rebuilt without it during development.

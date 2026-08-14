@@ -38,6 +38,7 @@ struct MenuBarView: View {
     private var idleContent: some View {
         VStack(alignment: .leading, spacing: 4) {
             Button {
+                Log.file("ui", "start button tapped")
                 Task { await controller.startRecording() }
             } label: {
                 Label("Начать запись", systemImage: "record.circle")
@@ -92,6 +93,7 @@ struct MenuBarView: View {
             }
 
             Button {
+                Log.file("ui", "stop button tapped")
                 Task { await controller.stopRecording() }
             } label: {
                 Label("Остановить", systemImage: "stop.circle")

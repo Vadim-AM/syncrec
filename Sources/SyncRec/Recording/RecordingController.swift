@@ -12,7 +12,9 @@ final class RecordingController {
 
     // MARK: - UI-facing state
 
-    private(set) var phase: RecordingPhase = .idle
+    private(set) var phase: RecordingPhase = .idle {
+        didSet { Log.file("phase", "\(String(describing: oldValue)) -> \(String(describing: phase))") }
+    }
     private(set) var elapsed: TimeInterval = 0
     private(set) var micLevel: Float = 0
     private(set) var systemLevel: Float = 0
@@ -52,13 +54,17 @@ final class RecordingController {
     // MARK: - Public actions
 
     func startRecording() async {
+        Log.file("controller", "startRecording requested (phase=\(String(describing: phase)))")
         guard phase == .idle else { return }
         phase = .starting
         lastError = nil
         isSuspectedSilent = false
         disableSuddenTermination()
+        armStartingWatchdog()
 
-        guard await ensureMicPermission() else {
+        let micPermission = await ensureMicPermission()
+        Log.file("controller", "mic permission: \(micPermission)")
+        guard micPermission else {
             phase = .idle
             enableSuddenTermination()
             return
@@ -97,11 +103,13 @@ final class RecordingController {
         }
         guard phase == .starting else { return }
         guard micFirstBufferAt != nil else {
+            Log.file("controller", "mic first buffer NOT confirmed within 3s")
             lastError = "Микрофон не подтвердил первый буфер за 3 секунды"
             await teardownFailedStart()
             return
         }
 
+        Log.file("controller", "mic first buffer confirmed, entering recording")
         sessionStartedAt = Date()
         phase = .recording
         deviceMonitor.onDefaultOutputDeviceChanged = { [weak self] in
@@ -112,6 +120,7 @@ final class RecordingController {
     }
 
     func stopRecording() async {
+        Log.file("controller", "stopRecording requested (phase=\(String(describing: phase)))")
         guard phase == .starting || phase == .recording else { return }
         phase = .stopping
         stopTimers()
@@ -151,9 +160,10 @@ final class RecordingController {
 
         do {
             let result = try await Finalizer.finalize(input)
+            Log.file("controller", "finalize ok: \(result.outputURLs.map(\.lastPathComponent).joined(separator: ", "))")
             notifier.notifySaved(url: result.outputURLs[0], duration: result.duration, sizeBytes: result.fileSizeBytes)
         } catch {
-            logger.error("Finalize failed: \(error, privacy: .public)")
+            Log.file("controller", "finalize FAILED: \(error.localizedDescription)")
             lastError = error.localizedDescription
             notifier.notifyFinalizeFailed(micURL: input.micURL, systemURL: input.systemURL)
         }
@@ -204,8 +214,11 @@ final class RecordingController {
             micCapture.startAsync(writingTo: url, preferredDeviceUID: settings.micDeviceUID, completion: complete)
         }
         if case .failure(let error) = result {
+            Log.file("controller", "mic start FAILED: \(error.localizedDescription)")
             lastError = error.localizedDescription
             await teardownFailedStart()
+        } else {
+            Log.file("controller", "mic start ok")
         }
     }
 
@@ -220,9 +233,10 @@ final class RecordingController {
         }
         switch result {
         case .success:
+            Log.file("controller", "system start ok")
             systemAlive = true
         case .failure(let error):
-            logger.warning("System audio start failed, entering retry cycle: \(error, privacy: .public)")
+            Log.file("controller", "system start FAILED, retry cycle: \(error.localizedDescription)")
             systemAlive = false
             scheduleSystemRebuild()
         }
@@ -250,7 +264,25 @@ final class RecordingController {
         }
     }
 
+    private var startAttemptID = UUID()
+
+    /// Self-heal: if .starting somehow outlives every internal timeout,
+    /// force-tear the session down instead of showing "Подготовка…" forever.
+    /// Should never fire; when it does, the trace file holds the path taken.
+    private func armStartingWatchdog() {
+        let attempt = UUID()
+        startAttemptID = attempt
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 25_000_000_000)
+            guard let self, self.startAttemptID == attempt, self.phase == .starting else { return }
+            Log.file("controller", "STARTING watchdog fired — forcing teardown")
+            self.lastError = "Старт записи завис и был сброшен автоматически"
+            await self.teardownFailedStart()
+        }
+    }
+
     private func teardownFailedStart() async {
+        Log.file("controller", "teardownFailedStart")
         await stopCaptures()
         if let sessionFolder {
             try? FileManager.default.removeItem(at: sessionFolder)
