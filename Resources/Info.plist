@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key>
+	<string>SyncRec</string>
+	<key>CFBundleDisplayName</key>
+	<string>SyncRec</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.syncrec.app</string>
+	<key>CFBundleVersion</key>
+	<string>0</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.0</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleExecutable</key>
+	<string>SyncRec</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.4</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>SyncRec использует микрофон, чтобы записать вашу реплику в разговоре.</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>SyncRec захватывает системный звук (голоса собеседников), чтобы записать созвон целиком.</string>
+</dict>
+</plist>
