@@ -13,6 +13,7 @@ final class MenuPanel: NSPanel {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency UNUserNotificationCenterDelegate {
     let controller = RecordingController()
+    private let hotKeyManager = HotKeyManager()
 
     private var sigtermSource: DispatchSourceSignal?
     private var sigintSource: DispatchSourceSignal?
@@ -52,6 +53,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency UNUser
 
         installSignalHandlers()
         setupStatusItem()
+        setupHotKey()
         runSmokeTestIfRequested()
     }
 
@@ -176,16 +178,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency UNUser
         guard let button = statusItem?.button else { return }
         switch controller.phase {
         case .recording:
-            button.image = NSImage(systemSymbolName: "record.circle.fill", accessibilityDescription: "Идёт запись")
+            // Colored (non-template) red glyph — the only phase where the
+            // icon should stand out instead of adapting to the menu bar tint.
+            let image = NSImage(systemSymbolName: "record.circle.fill", accessibilityDescription: "Идёт запись")?
+                .withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [.systemRed]))
+            image?.isTemplate = false
+            button.image = image
             button.attributedTitle = NSAttributedString(
                 string: " \(formattedElapsed)",
                 attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)]
             )
         case .finalizing:
-            button.image = NSImage(systemSymbolName: "hourglass.circle", accessibilityDescription: "Сохранение записи")
+            let image = NSImage(systemSymbolName: "hourglass.circle", accessibilityDescription: "Сохранение записи")
+            image?.isTemplate = true
+            button.image = image
             button.attributedTitle = NSAttributedString(string: "")
         default:
-            button.image = NSImage(systemSymbolName: "waveform.circle", accessibilityDescription: "SyncRec")
+            let image = NSImage(systemSymbolName: "waveform.circle", accessibilityDescription: "SyncRec")
+            image?.isTemplate = true
+            button.image = image
             button.attributedTitle = NSAttributedString(string: "")
         }
     }
@@ -202,6 +213,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency UNUser
         }
         settingsWindow.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    // MARK: - Global hotkey (⌥⌘R)
+
+    private func setupHotKey() {
+        hotKeyManager.handler = { [weak self] in
+            Task { @MainActor in await self?.controller.toggleRecording() }
+        }
+        // SettingsStore has no AppKit/Carbon dependency of its own — it just
+        // calls this closure back whenever the toggle changes, from
+        // SettingsView or anywhere else `hotkeyEnabled` gets set.
+        controller.settings.onHotkeyEnabledChanged = { [weak self] enabled in
+            Task { @MainActor in self?.applyHotKeyEnabled(enabled) }
+        }
+        applyHotKeyEnabled(controller.settings.hotkeyEnabled)
+    }
+
+    private func applyHotKeyEnabled(_ enabled: Bool) {
+        if enabled {
+            hotKeyManager.register()
+        } else {
+            hotKeyManager.unregister()
+        }
     }
 
     // MARK: - Notifications

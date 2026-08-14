@@ -22,6 +22,7 @@ final class SettingsStore {
         static let detectWeekdaysOnly = "detectWeekdaysOnly"
         static let detectFromMinutes = "detectFromMinutes"
         static let detectToMinutes = "detectToMinutes"
+        static let hotkeyEnabled = "hotkeyEnabled"
     }
 
     private let defaults: UserDefaults
@@ -71,6 +72,18 @@ final class SettingsStore {
         didSet { defaults.set(detectToMinutes, forKey: Keys.detectToMinutes) }
     }
 
+    /// Глобальный хоткей ⌥⌘R (старт/стоп записи из любого приложения).
+    var hotkeyEnabled: Bool {
+        didSet {
+            defaults.set(hotkeyEnabled, forKey: Keys.hotkeyEnabled)
+            onHotkeyEnabledChanged?(hotkeyEnabled)
+        }
+    }
+
+    /// AppDelegate вешает сюда re-register/unregister хоткея — SettingsStore
+    /// сам не знает про AppKit/Carbon.
+    var onHotkeyEnabledChanged: ((Bool) -> Void)?
+
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
 
@@ -116,6 +129,12 @@ final class SettingsStore {
             detectToMinutes = defaults.integer(forKey: Keys.detectToMinutes)
         } else {
             detectToMinutes = 1080
+        }
+
+        if defaults.object(forKey: Keys.hotkeyEnabled) != nil {
+            hotkeyEnabled = defaults.bool(forKey: Keys.hotkeyEnabled)
+        } else {
+            hotkeyEnabled = true
         }
     }
 

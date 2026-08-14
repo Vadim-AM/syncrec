@@ -21,6 +21,12 @@ final class RecordingController {
     private(set) var systemAlive: Bool = true
     private(set) var isSuspectedSilent: Bool = false
     private(set) var currentMicName: String?
+    /// Имя приложения звонка, если текущая сессия начата детектором и оно
+    /// известно (`nil` для ручного старта или когда детектор его не узнал).
+    private(set) var currentCallAppName: String?
+    /// Последняя успешно сохранённая запись этой сессии приложения — только
+    /// в памяти, не персистится и не восстанавливается между запусками.
+    private(set) var lastRecording: (url: URL, duration: TimeInterval, sizeBytes: Int64)?
     var lastError: String?
 
     // MARK: - Collaborators
@@ -51,6 +57,11 @@ final class RecordingController {
     /// Latches once per detected call so `.ask`/`.auto` fire exactly once per
     /// call, reset back to false the moment `CallDetector` reports the call over.
     private var handledCurrentCall = false
+    /// Set in `handleCallStarted` for both `.ask`/`.auto`; consumed in
+    /// `startRecording(startedByDetector:)` to populate `currentCallAppName`
+    /// — covers `.auto` (consumed immediately, same call chain) and `.ask`
+    /// (consumed later, when the notification's "Записать" action fires).
+    private var pendingDetectedCallAppName: String?
 
     private let micLevelBox = LevelMeter()
     private let systemLevelBox = LevelMeter()
@@ -68,6 +79,9 @@ final class RecordingController {
         Log.file("controller", "startRecording requested (phase=\(String(describing: phase)), startedByDetector=\(startedByDetector))")
         guard phase == .idle else { return }
         sessionStartedByDetector = startedByDetector
+        if startedByDetector {
+            currentCallAppName = pendingDetectedCallAppName
+        }
         phase = .starting
         lastError = nil
         isSuspectedSilent = false
@@ -174,6 +188,7 @@ final class RecordingController {
             let result = try await Finalizer.finalize(input)
             Log.file("controller", "finalize ok: \(result.outputURLs.map(\.lastPathComponent).joined(separator: ", "))")
             notifier.notifySaved(url: result.outputURLs[0], duration: result.duration, sizeBytes: result.fileSizeBytes)
+            lastRecording = (url: result.outputURLs[0], duration: result.duration, sizeBytes: result.fileSizeBytes)
         } catch {
             Log.file("controller", "finalize FAILED: \(error.localizedDescription)")
             lastError = error.localizedDescription
@@ -183,6 +198,20 @@ final class RecordingController {
         resetSessionState()
         enableSuddenTermination()
         phase = .idle
+    }
+
+    /// Backing action for the ⌥⌘R global hotkey — idle starts, recording
+    /// stops, any other (transient) phase is left alone.
+    func toggleRecording() async {
+        Log.file("ui", "hotkey toggle")
+        switch phase {
+        case .idle:
+            await startRecording()
+        case .recording:
+            await stopRecording()
+        case .starting, .stopping, .finalizing:
+            break
+        }
     }
 
     // MARK: - Start helpers
@@ -315,6 +344,7 @@ final class RecordingController {
         systemLevel = 0
         isSuspectedSilent = false
         currentMicName = nil
+        currentCallAppName = nil
         rebuildAttempt = 0
         sessionStartedByDetector = false
     }
@@ -421,6 +451,7 @@ final class RecordingController {
         guard phase == .idle else { return }
         guard !handledCurrentCall else { return }
         handledCurrentCall = true
+        pendingDetectedCallAppName = appName
         Log.file("controller", "call detected, mode=\(settings.callDetectMode.rawValue) app=\(appName ?? "?")")
         switch settings.callDetectMode {
         case .off:

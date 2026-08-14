@@ -12,40 +12,54 @@ struct SettingsView: View {
 
     var body: some View {
         Form {
-            Picker("Режим записи", selection: Binding(
-                get: { settings.outputMode },
-                set: { settings.outputMode = $0 }
-            )) {
-                Text("Стерео (мик / собеседники)").tag(OutputMode.stereo)
-                Text("Моно-микс").tag(OutputMode.monoMix)
-                Text("Раздельные файлы").tag(OutputMode.split)
-            }
-            .pickerStyle(.radioGroup)
-
-            HStack {
-                Text(settings.destinationFolder.path)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Spacer()
-                Button("Выбрать…") { chooseFolder() }
-            }
-            if let folderError {
-                Text(folderError)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-            }
-
-            Picker("Микрофон", selection: Binding(
-                get: { settings.micDeviceUID ?? "" },
-                set: { settings.micDeviceUID = $0.isEmpty ? nil : $0 }
-            )) {
-                Text("Авто — микрофон активного звонка, иначе встроенный").tag("")
-                ForEach(inputDevices, id: \.uid) { device in
-                    Text(device.name).tag(device.uid)
+            Section {
+                Picker("Режим записи", selection: Binding(
+                    get: { settings.outputMode },
+                    set: { settings.outputMode = $0 }
+                )) {
+                    Text("Стерео (мик / собеседники)").tag(OutputMode.stereo)
+                    Text("Моно-микс").tag(OutputMode.monoMix)
+                    Text("Раздельные файлы").tag(OutputMode.split)
                 }
+                .pickerStyle(.radioGroup)
+                Text("Стерео: L = микрофон, R = собеседники — рекомендуемый режим. Моно-микс: оба канала усреднены в один. Раздельные файлы: два отдельных .m4a.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                HStack {
+                    Text(settings.destinationFolder.path)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer()
+                    Button("Изменить…") { chooseFolder() }
+                }
+                if let folderError {
+                    Text(folderError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            } header: {
+                Text("Запись")
             }
 
-            Section("Автодетект звонков") {
+            Section {
+                Picker("Микрофон", selection: Binding(
+                    get: { settings.micDeviceUID ?? "" },
+                    set: { settings.micDeviceUID = $0.isEmpty ? nil : $0 }
+                )) {
+                    Text("Авто").tag("")
+                    ForEach(inputDevices, id: \.uid) { device in
+                        Text(device.name).tag(device.uid)
+                    }
+                }
+            } header: {
+                Text("Микрофон")
+            } footer: {
+                Text("Авто — микрофон активного звонка, иначе встроенный")
+                    .font(.caption)
+            }
+
+            Section {
                 Picker("Режим", selection: Binding(
                     get: { settings.callDetectMode },
                     set: { settings.callDetectMode = $0 }
@@ -55,6 +69,9 @@ struct SettingsView: View {
                     Text("Записывать автоматически").tag(CallDetectMode.auto)
                 }
                 .pickerStyle(.radioGroup)
+                Text("Выключен: детект не влияет ни на что. Спрашивать: уведомление с кнопкой «Записать». Автоматически: запись стартует сама.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
 
                 Toggle("Только по будням", isOn: Binding(
                     get: { settings.detectWeekdaysOnly },
@@ -70,7 +87,14 @@ struct SettingsView: View {
                     get: { Self.date(fromMinutes: settings.detectToMinutes) },
                     set: { settings.detectToMinutes = Self.minutes(from: $0) }
                 ), displayedComponents: .hourAndMinute)
+            } header: {
+                Text("Автодетект звонков")
+            } footer: {
+                Text("Звонок = другое приложение захватило микрофон")
+                    .font(.caption)
+            }
 
+            Section {
                 Toggle("Запускать при входе в систему", isOn: Binding(
                     get: { launchAtLoginEnabled },
                     set: { toggleLaunchAtLogin($0) }
@@ -80,10 +104,20 @@ struct SettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.red)
                 }
+
+                Toggle("Глобальный хоткей ⌥⌘R", isOn: Binding(
+                    get: { settings.hotkeyEnabled },
+                    set: { settings.hotkeyEnabled = $0 }
+                ))
+            } header: {
+                Text("Система")
+            } footer: {
+                Text("⌥⌘R — начать/остановить запись из любого приложения")
+                    .font(.caption)
             }
         }
-        .padding(20)
-        .frame(width: 420)
+        .formStyle(.grouped)
+        .frame(width: 440)
         .onAppear {
             inputDevices = CoreAudioUtils.listInputDevices()
             launchAtLoginEnabled = SMAppService.mainApp.status == .enabled

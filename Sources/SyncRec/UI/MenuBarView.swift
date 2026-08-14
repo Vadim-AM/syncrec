@@ -52,15 +52,22 @@ struct MenuBarView: View {
                 Log.file("ui", "start button tapped")
                 Task { await controller.startRecording() }
             } label: {
-                Label("Начать запись", systemImage: "record.circle")
+                Label("Начать запись", systemImage: "record.circle.fill")
                     .frame(maxWidth: .infinity)
             }
             .controlSize(.large)
             .buttonStyle(.borderedProminent)
+            .frame(height: 40)
             .padding(.bottom, 8)
 
             Divider()
                 .padding(.bottom, 4)
+
+            if let lastRecording = controller.lastRecording {
+                MenuRow(title: lastRecordingLabel(lastRecording), systemImage: "waveform") {
+                    NSWorkspace.shared.activateFileViewerSelecting([lastRecording.url])
+                }
+            }
 
             MenuRow(title: "Папка записей", systemImage: "folder") {
                 NSWorkspace.shared.open(controller.settings.destinationFolder)
@@ -77,11 +84,32 @@ struct MenuBarView: View {
                 NSApp.terminate(nil)
             }
 
-            Text(detectStatusLine)
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
-                .padding(.top, 4)
+            DetectStatusRow(text: detectStatusLine, isActive: isDetectActive, action: openSettingsAction)
         }
+    }
+
+    /// «Последняя запись» — «sync_2026-08-14_1430 · 25 с · 2,1 МБ».
+    private func lastRecordingLabel(_ recording: (url: URL, duration: TimeInterval, sizeBytes: Int64)) -> String {
+        let name = recording.url.deletingPathExtension().lastPathComponent
+        return "\(name) · \(formatDuration(recording.duration)) · \(formatSize(recording.sizeBytes))"
+    }
+
+    private func formatDuration(_ duration: TimeInterval) -> String {
+        let total = Int(duration)
+        if total < 60 {
+            return "\(total) с"
+        }
+        return String(format: "%d:%02d", total / 60, total % 60)
+    }
+
+    private func formatSize(_ bytes: Int64) -> String {
+        let megabytes = Double(bytes) / 1_048_576.0
+        return String(format: "%.1f МБ", megabytes).replacingOccurrences(of: ".", with: ",")
+    }
+
+    private var isDetectActive: Bool {
+        let settings = controller.settings
+        return settings.callDetectMode != .off && settings.isWithinDetectionWindow()
     }
 
     /// «Автодетект: выключен» / «…спрашивать · буд 09:00–18:00» /
@@ -107,16 +135,19 @@ struct MenuBarView: View {
 
     private var recordingContent: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(formattedElapsed)
-                .font(.system(size: 32, weight: .semibold, design: .rounded))
-                .monospacedDigit()
-                .frame(maxWidth: .infinity, alignment: .center)
+            HStack(spacing: 6) {
+                PulsingDot()
+                Text(formattedElapsed)
+                    .font(.system(size: 32, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .frame(maxWidth: .infinity, alignment: .center)
+            }
 
             LevelMeterView(label: "Микрофон", level: controller.micLevel)
             if let name = controller.currentMicName {
                 Text(name).font(.caption2).foregroundStyle(.tertiary)
             }
-            LevelMeterView(label: "Собеседники", level: controller.systemLevel)
+            LevelMeterView(label: systemMeterLabel, level: controller.systemLevel)
 
             if !controller.systemAlive {
                 Text("Системный канал недоступен")
@@ -139,6 +170,11 @@ struct MenuBarView: View {
             .buttonStyle(.borderedProminent)
             .tint(.red)
         }
+    }
+
+    private var systemMeterLabel: String {
+        guard let appName = controller.currentCallAppName else { return "Собеседники" }
+        return "Собеседники · \(appName)"
     }
 
     private func statusContent(text: String) -> some View {
@@ -187,5 +223,58 @@ private struct MenuRow: View {
                 .fill(isHovered ? Color.accentColor : Color.clear)
         )
         .onHover { isHovered = $0 }
+    }
+}
+
+/// Same hover treatment as `MenuRow`, but caption-sized text with a leading
+/// status dot instead of an SF Symbol — used for the autodetect status line.
+private struct DetectStatusRow: View {
+    let text: String
+    let isActive: Bool
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(isActive ? Color.green : Color.secondary.opacity(0.5))
+                    .frame(width: 7, height: 7)
+                Text(text)
+                    .font(.caption2)
+                    .foregroundStyle(isHovered ? AnyShapeStyle(.white) : AnyShapeStyle(.tertiary))
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(isHovered ? Color.accentColor : Color.clear)
+        )
+        .onHover { isHovered = $0 }
+        .padding(.top, 4)
+    }
+}
+
+/// Recording indicator next to the elapsed timer: opacity breathes 1.0↔0.4
+/// on a ~1s loop, started once on appear.
+private struct PulsingDot: View {
+    @State private var isDim = false
+
+    var body: some View {
+        Circle()
+            .fill(Color.red)
+            .frame(width: 8, height: 8)
+            .opacity(isDim ? 0.4 : 1.0)
+            .onAppear {
+                withAnimation(.easeInOut(duration: 1.0).repeatForever(autoreverses: true)) {
+                    isDim = true
+                }
+            }
     }
 }
