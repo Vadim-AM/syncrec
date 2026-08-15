@@ -78,6 +78,19 @@ final class RecordingNotifier: @unchecked Sendable {
         deliver(content: content, fallbackBody: body, fallbackURL: nil)
     }
 
+    /// Fires once, the first time `Transcriber` actually has to download the
+    /// recognition weights (never on later launches, once they're on disk).
+    func notifyModelReady() {
+        let body = "Модель распознавания речи загружена, транскрипция продолжается"
+
+        let content = UNMutableNotificationContent()
+        content.title = "SyncRec"
+        content.body = body
+        content.sound = .default
+
+        deliver(content: content, fallbackBody: body, fallbackURL: nil)
+    }
+
     func notifyTranscriptReady(txtURL: URL) {
         let body = "Транскрипт готов — \(txtURL.lastPathComponent)"
 

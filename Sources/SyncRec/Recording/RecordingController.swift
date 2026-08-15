@@ -27,8 +27,9 @@ final class RecordingController {
     /// Последняя успешно сохранённая запись этой сессии приложения — только
     /// в памяти, не персистится и не восстанавливается между запусками.
     private(set) var lastRecording: (url: URL, duration: TimeInterval, sizeBytes: Int64)?
-    /// Имя (без расширения) файла, который сейчас транскрибируется, или nil.
-    private(set) var transcribingName: String?
+    /// Статус текущей транскрипции ("<имя>", "<имя> · 42%", "<имя> — скачиваю
+    /// модель распознавания… 12%"), или nil, если очередь пуста.
+    private(set) var transcribingStatus: String?
     /// Путь готового транскрипта последней записи — предпосылка для «Собрать
     /// пакет». Сбрасывается на каждый новый старт записи.
     private(set) var lastTranscriptURL: URL?
@@ -412,8 +413,8 @@ final class RecordingController {
     }
 
     private func wireTranscriber() {
-        transcriber.onStateChange = { [weak self] name in
-            Task { @MainActor in self?.transcribingName = name }
+        transcriber.onStateChange = { [weak self] status in
+            Task { @MainActor in self?.transcribingStatus = status }
         }
         transcriber.onFinished = { [weak self] audioURL, txtURL in
             Task { @MainActor in
@@ -429,6 +430,9 @@ final class RecordingController {
         }
         transcriber.onFailed = { [weak self] audioURL, reason in
             Task { @MainActor in self?.notifier.notifyTranscriptFailed(audioURL: audioURL, reason: reason) }
+        }
+        transcriber.onModelDownloaded = { [weak self] in
+            Task { @MainActor in self?.notifier.notifyModelReady() }
         }
     }
 

@@ -79,11 +79,11 @@ struct MenuBarView: View {
                 }
             }
 
-            if let transcribingName = controller.transcribingName {
+            if let transcribingStatus = controller.transcribingStatus {
                 HStack(spacing: 8) {
                     ProgressView()
                         .controlSize(.small)
-                    Text("Транскрибирую… \(transcribingName)")
+                    Text(transcribingStatus)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -157,7 +157,7 @@ struct MenuBarView: View {
         let transcriptMark: String
         if controller.lastTranscriptURL != nil {
             transcriptMark = "✓"
-        } else if controller.transcribingName != nil {
+        } else if controller.transcribingStatus != nil {
             transcriptMark = "…"
         } else {
             transcriptMark = "—"

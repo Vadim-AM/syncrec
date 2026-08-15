@@ -85,7 +85,8 @@ final class SettingsStore {
     /// сам не знает про AppKit/Carbon.
     var onHotkeyEnabledChanged: ((Bool) -> Void)?
 
-    /// Автотранскрипт после записи (mlx-whisper через uvx).
+    /// Автотранскрипт после записи (whisper.cpp, нативно, без сети после
+    /// разового скачивания весов).
     var autoTranscribe: Bool {
         didSet { defaults.set(autoTranscribe, forKey: Keys.autoTranscribe) }
     }

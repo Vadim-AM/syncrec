@@ -21,6 +21,14 @@ cp "Resources/Info.plist" "$APP_DIR/Contents/Info.plist"
 cp "Scripts/syncpack.sh" "Scripts/syncpack-prompt.md" "$APP_DIR/Contents/Resources/"
 chmod +x "$APP_DIR/Contents/Resources/syncpack.sh"
 
+# whisper.cpp's XCFramework binaryTarget (see Package.swift) embeds its Metal
+# shaders straight into the compiled library — no loose .metallib/.bundle
+# resource anywhere under .build/release/ to copy. What DOES need copying is
+# the framework itself: SPM links the executable against it via
+# `@loader_path` (see `otool -l`), i.e. "look next to me" — so it has to live
+# in Contents/MacOS/, right beside the binary, not Contents/Frameworks/.
+cp -R ".build/release/whisper.framework" "$APP_DIR/Contents/MacOS/whisper.framework"
+
 BUILD_VERSION="$(date +%Y%m%d.%H%M%S)"
 plutil -replace CFBundleVersion -string "$BUILD_VERSION" "$APP_DIR/Contents/Info.plist"
 
@@ -31,6 +39,12 @@ if [ "$IDENTITY" = "-" ]; then
     echo "    For stable grants across rebuilds, create a self-signed certificate (see README)"
     echo "    and set SIGN_IDENTITY, or reset current grants: tccutil reset All com.syncrec.app"
 fi
+
+# The embedded framework needs its own signature before the outer bundle is
+# signed — codesign refuses to sign a bundle over an unsigned nested code
+# object ("code object is not signed at all").
+echo "==> codesign whisper.framework (identity: $IDENTITY)"
+codesign --force --sign "$IDENTITY" --timestamp=none "$APP_DIR/Contents/MacOS/whisper.framework"
 
 echo "==> codesign (identity: $IDENTITY)"
 codesign --force --sign "$IDENTITY" --timestamp=none "$APP_DIR"

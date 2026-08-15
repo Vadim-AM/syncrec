@@ -1,32 +1,43 @@
 import Foundation
 
-/// Runs `mlx_whisper` (via `uvx`) on finished recordings, one job at a time.
-/// `enqueue` is fire-and-forget from `RecordingController`; progress/results
-/// flow back out through the three callbacks below. All callbacks fire off
-/// the transcriber's own serial queue — callers hop to MainActor themselves.
+/// Runs native whisper.cpp transcription (`NativeWhisper`) on finished
+/// recordings, one job at a time. `enqueue` is fire-and-forget from
+/// `RecordingController`; progress/results flow back out through the four
+/// callbacks below. All callbacks fire off the transcriber's own serial
+/// queue — callers hop to MainActor themselves.
 final class Transcriber: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.syncrec.transcriber")
     private var pending: [URL] = []
-    private var currentProcess: Process?
+    private var isBusy = false
+    private var lastReportedStatus: String?
+    private let nativeWhisper = NativeWhisper()
     private let logger = Log.logger("Transcriber")
 
-    /// Имя (без расширения) файла, который сейчас транскрибируется, или nil,
+    private static let language = "ru"
+
+    /// Строка статуса текущего задания, готовая к показу как есть ("Транскрибирую
+    /// <имя>… 42%", "<имя>: скачиваю модель распознавания… 12%"), или nil,
     /// если очередь пуста.
     var onStateChange: ((String?) -> Void)?
     /// (аудио, txt) — задание завершилось успехом.
     var onFinished: ((URL, URL) -> Void)?
     /// (аудио, краткая причина) — задание не удалось.
     var onFailed: ((URL, String) -> Void)?
+    /// Веса распознавания только что скачались (раньше их не было ни у
+    /// SyncRec, ни у Speakeasy) — RecordingController решает, слать ли
+    /// уведомление. Не вызывается на "уже установлена" быстром пути.
+    var onModelDownloaded: (() -> Void)?
 
-    private static let uvxCandidates = [
-        "\(NSHomeDirectory())/.local/bin/uvx",
-        "/opt/homebrew/bin/uvx"
-    ]
+    enum DownloadError: Error, LocalizedError {
+        case httpStatus(Int)
+        case moveFailed(underlying: Error)
 
-    /// Первый существующий путь из кандидатов, или nil если uvx нигде не найден.
-    static func resolveUvxPath() -> String? {
-        let fm = FileManager.default
-        return uvxCandidates.first { fm.isExecutableFile(atPath: $0) }
+        var errorDescription: String? {
+            switch self {
+            case .httpStatus(let code): return "сервер ответил кодом \(code)"
+            case .moveFailed(let error): return "не удалось сохранить файл: \(error.localizedDescription)"
+            }
+        }
     }
 
     func enqueue(url: URL) {
@@ -37,107 +48,168 @@ final class Transcriber: @unchecked Sendable {
         }
     }
 
-    /// Terminates whatever's in flight and drops everything still queued —
-    /// called on Quit, which must never wait minutes on a transcription.
+    /// Drops everything still queued — called on Quit, which must never wait
+    /// minutes on a transcription. Unlike the old subprocess-based version,
+    /// this can't reach into an in-flight `whisper_full` call and abort it:
+    /// whisper.cpp has no cheap cancel short of a custom `abort_callback`,
+    /// which isn't wired up here (out of scope — see the handoff report).
+    /// That's a no-op in practice, not a regression: `AppDelegate.applicationShouldTerminate`
+    /// never waited for this queue to drain either, old or new — it cancels
+    /// then returns `.terminateNow`/`.terminateLater` immediately, so the
+    /// process ends mid-call exactly as readily as it always could mid-SIGTERM.
     func cancelAll() {
         queue.async { [weak self] in
-            guard let self else { return }
-            self.pending.removeAll()
-            self.currentProcess?.terminate()
+            self?.pending.removeAll()
         }
     }
 
-    // MARK: - Queue (runs on `queue`)
+    // MARK: - Queue (state mutated only on `queue`)
 
     private func startNextIfIdle() {
-        guard currentProcess == nil, !pending.isEmpty else { return }
+        guard !isBusy, !pending.isEmpty else { return }
         let url = pending.removeFirst()
-        runJob(for: url)
+        isBusy = true
+        let name = url.deletingPathExtension().lastPathComponent
+        reportStatus("Транскрибирую \(name)…")
+        Task { [weak self] in
+            await self?.runJob(url: url, name: name)
+        }
     }
 
-    private func runJob(for url: URL) {
-        let name = url.deletingPathExtension().lastPathComponent
-        onStateChange?(name)
+    private func finishJob() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.isBusy = false
+            self.reportStatus(nil)
+            self.startNextIfIdle()
+        }
+    }
 
-        guard let uvxPath = Self.resolveUvxPath() else {
-            logger.error("uvx not found, skipping transcription for \(url.lastPathComponent, privacy: .public)")
-            Log.file("transcribe", "skip: uvx не найден (\(url.lastPathComponent))")
-            onFailed?(url, "uvx не найден")
-            onStateChange?(nil)
-            startNextIfIdle()
+    /// Every `onStateChange` call funnels through here so repeated identical
+    /// values (e.g. the same whole percent reported twice by whisper.cpp's
+    /// progress callback) don't churn the UI — matters more here than it did
+    /// for the old subprocess (whose stderr-scraped progress was already
+    /// coarse) now that a hour-long recording can drive dozens of callback
+    /// invocations. Must run on `queue`.
+    private func reportStatus(_ status: String?) {
+        guard status != lastReportedStatus else { return }
+        lastReportedStatus = status
+        onStateChange?(status)
+    }
+
+    // MARK: - One job
+
+    private func runJob(url: URL, name: String) async {
+        let startedAt = Date()
+        Log.file("transcribe", "start: \(url.lastPathComponent)")
+
+        do {
+            try await ensureModelInstalled(reportingAs: name)
+        } catch {
+            logger.error("Model download failed for \(url.lastPathComponent, privacy: .public): \(error, privacy: .public)")
+            Log.file("transcribe", "model download FAILED: \(error.localizedDescription)")
+            onFailed?(url, "модель распознавания: \(error.localizedDescription)")
+            finishJob()
             return
         }
 
-        let audioDir = url.deletingLastPathComponent()
-        let arguments = [
-            "--from", "mlx-whisper", "mlx_whisper",
-            url.path,
-            "--model", "mlx-community/whisper-large-v3-turbo",
-            "--language", "ru",
-            "--output-dir", audioDir.path,
-            "--output-format", "txt",
-            "--condition-on-previous-text", "False",
-            "--hallucination-silence-threshold", "2.0"
-        ]
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: uvxPath)
-        process.arguments = arguments
-
-        // mlx_whisper shells out to ffmpeg — make sure it's reachable even
-        // when this process's PATH doesn't already include Homebrew's bin.
-        var environment = ProcessInfo.processInfo.environment
-        environment["HF_HOME"] = "/Users/me/Models/whisper-mlx"
-        let existingPath = environment["PATH"] ?? ""
-        environment["PATH"] = existingPath.isEmpty ? "/opt/homebrew/bin" : "\(existingPath):/opt/homebrew/bin"
-        process.environment = environment
-
-        let stderrPipe = Pipe()
-        process.standardError = stderrPipe
-        var stderrTail = Data()
-        stderrPipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
-            guard !data.isEmpty else { return }
-            stderrTail.append(data)
-            if stderrTail.count > 4096 {
-                stderrTail = stderrTail.suffix(4096)
-            }
-        }
-
-        let startedAt = Date()
-        Log.file("transcribe", "start: \(uvxPath) \(arguments.joined(separator: " "))")
-
-        process.terminationHandler = { [weak self] proc in
-            stderrPipe.fileHandleForReading.readabilityHandler = nil
-            guard let self else { return }
-            self.queue.async {
-                self.currentProcess = nil
-                let elapsed = Date().timeIntervalSince(startedAt)
-                let txtURL = audioDir.appendingPathComponent("\(name).txt")
-                let succeeded = proc.terminationStatus == 0 && FileManager.default.fileExists(atPath: txtURL.path)
-                Log.file("transcribe", "finish: exit=\(proc.terminationStatus) elapsed=\(String(format: "%.1f", elapsed))s ok=\(succeeded)")
-                if succeeded {
-                    self.onFinished?(url, txtURL)
-                } else {
-                    let tail = String(data: stderrTail, encoding: .utf8) ?? ""
-                    let reason = String(tail.suffix(200))
-                    self.onFailed?(url, reason.isEmpty ? "exit \(proc.terminationStatus)" : reason)
-                }
-                self.onStateChange?(nil)
-                self.startNextIfIdle()
-            }
-        }
-
         do {
-            currentProcess = process
-            try process.run()
+            let text = try await nativeWhisper.transcribe(url: url, language: Self.language) { [weak self] percent in
+                self?.queue.async { self?.reportStatus("Транскрибирую \(name)… \(percent)%") }
+            }
+            let txtURL = url.deletingLastPathComponent().appendingPathComponent("\(name).txt")
+            try text.write(to: txtURL, atomically: true, encoding: .utf8)
+            let elapsed = Date().timeIntervalSince(startedAt)
+            Log.file("transcribe", "finish: exit=ok elapsed=\(String(format: "%.1f", elapsed))s")
+            onFinished?(url, txtURL)
         } catch {
-            currentProcess = nil
-            logger.error("Failed to launch uvx: \(error, privacy: .public)")
-            Log.file("transcribe", "launch FAILED: \(error.localizedDescription)")
-            onFailed?(url, "не удалось запустить uvx: \(error.localizedDescription)")
-            onStateChange?(nil)
-            startNextIfIdle()
+            let elapsed = Date().timeIntervalSince(startedAt)
+            logger.error("Transcription failed for \(url.lastPathComponent, privacy: .public): \(error, privacy: .public)")
+            Log.file("transcribe", "finish: exit=FAILED elapsed=\(String(format: "%.1f", elapsed))s reason=\(error.localizedDescription)")
+            onFailed?(url, error.localizedDescription)
         }
+        finishJob()
+    }
+
+    // MARK: - Model download
+
+    /// Downloads whatever's missing — the recognition weights and/or the VAD
+    /// model (`NativeWhisper` always transcribes with VAD on, see its doc) —
+    /// straight from their respective Hugging Face repos; no-op for a file
+    /// whose candidate path (see `NativeWhisper.modelURL`/`vadModelURL`)
+    /// already resolves. Progress goes through the same `onStateChange` path
+    /// as transcription progress; `onModelDownloaded` fires once if anything
+    /// was actually downloaded (never on the "everything already installed"
+    /// fast path).
+    private func ensureModelInstalled(reportingAs name: String) async throws {
+        var downloadedSomething = false
+        if !NativeWhisper.isModelInstalled {
+            try await downloadModelFile(
+                sourceURL: URL(string: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/\(NativeWhisper.modelFileName)")!,
+                destination: NativeWhisper.modelDownloadDestination,
+                reportingAs: name
+            )
+            downloadedSomething = true
+        }
+        if !NativeWhisper.isVadModelInstalled {
+            try await downloadModelFile(
+                sourceURL: URL(string: "https://huggingface.co/ggml-org/whisper-vad/resolve/main/\(NativeWhisper.vadModelFileName)")!,
+                destination: NativeWhisper.vadModelDownloadDestination,
+                reportingAs: name
+            )
+            downloadedSomething = true
+        }
+        if downloadedSomething {
+            onModelDownloaded?()
+        }
+    }
+
+    /// Keeps the download's KVO token alive for its duration — an unretained
+    /// `NSKeyValueObservation` invalidates itself immediately. Single-flight
+    /// by construction (`isBusy` gates one job at a time), so no queue needed
+    /// to guard this.
+    private var modelDownloadObservation: NSKeyValueObservation?
+
+    /// Generic `URLSession` download with real progress (KVO on the task's
+    /// `Progress`) into `destination`, reported through `onStateChange` as
+    /// "<name>: скачиваю модель распознавания… N%". Shared by the main
+    /// weights and, if ever needed, a VAD model — same mechanism, different
+    /// file/destination.
+    private func downloadModelFile(sourceURL: URL, destination: URL, reportingAs name: String) async throws {
+        try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+        queue.async { [weak self] in self?.reportStatus("\(name): скачиваю модель распознавания… 0%") }
+
+        let session = URLSession(configuration: .default)
+        let outcome: Result<Void, Error> = await withCheckedContinuation { continuation in
+            let task = session.downloadTask(with: sourceURL) { location, response, error in
+                if let error {
+                    continuation.resume(returning: .failure(error))
+                    return
+                }
+                guard let location, let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                    let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+                    continuation.resume(returning: .failure(DownloadError.httpStatus(code)))
+                    return
+                }
+                // `location` is a temp file URLSession deletes right after
+                // this closure returns — the move has to happen in here, not
+                // after the continuation resumes and control returns below.
+                do {
+                    try? FileManager.default.removeItem(at: destination) // stale partial from a previous failed attempt
+                    try FileManager.default.moveItem(at: location, to: destination)
+                    continuation.resume(returning: .success(()))
+                } catch {
+                    continuation.resume(returning: .failure(DownloadError.moveFailed(underlying: error)))
+                }
+            }
+            modelDownloadObservation = task.progress.observe(\.fractionCompleted, options: [.new]) { [weak self] progress, _ in
+                let percent = Int(progress.fractionCompleted * 100)
+                self?.queue.async { self?.reportStatus("\(name): скачиваю модель распознавания… \(percent)%") }
+            }
+            task.resume()
+        }
+        modelDownloadObservation = nil
+
+        try outcome.get()
     }
 }

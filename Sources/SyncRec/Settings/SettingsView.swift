@@ -9,7 +9,6 @@ struct SettingsView: View {
     @State private var inputDevices: [(id: AudioDeviceID, uid: String, name: String)] = []
     @State private var launchAtLoginEnabled = SMAppService.mainApp.status == .enabled
     @State private var launchAtLoginError: String?
-    @State private var transcribeError: String?
 
     var body: some View {
         Form {
@@ -42,17 +41,12 @@ struct SettingsView: View {
 
                 Toggle("Автотранскрипт после записи", isOn: Binding(
                     get: { settings.autoTranscribe },
-                    set: { toggleAutoTranscribe($0) }
+                    set: { settings.autoTranscribe = $0 }
                 ))
-                if let transcribeError {
-                    Text(transcribeError)
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                }
             } header: {
                 Text("Запись")
             } footer: {
-                Text("mlx-whisper large-v3-turbo локально, .txt рядом с записью")
+                Text("whisper.cpp (large-v3-turbo, q5_0) локально, .txt рядом с записью")
                     .font(.caption)
             }
 
@@ -135,9 +129,6 @@ struct SettingsView: View {
         .onAppear {
             inputDevices = CoreAudioUtils.listInputDevices()
             launchAtLoginEnabled = SMAppService.mainApp.status == .enabled
-            if settings.autoTranscribe && Transcriber.resolveUvxPath() == nil {
-                transcribeError = "uvx не найден (~/.local/bin, /opt/homebrew/bin)"
-            }
         }
     }
 
@@ -155,17 +146,6 @@ struct SettingsView: View {
             launchAtLoginError = "Не удалось изменить автозапуск: \(error.localizedDescription)"
         }
         launchAtLoginEnabled = SMAppService.mainApp.status == .enabled
-    }
-
-    /// Resolves `uvx` right when the toggle is switched on — an unresolvable
-    /// path is surfaced immediately instead of silently failing later, mid-queue.
-    private func toggleAutoTranscribe(_ enabled: Bool) {
-        settings.autoTranscribe = enabled
-        if enabled && Transcriber.resolveUvxPath() == nil {
-            transcribeError = "uvx не найден (~/.local/bin, /opt/homebrew/bin)"
-        } else {
-            transcribeError = nil
-        }
     }
 
     /// Minutes-since-midnight <-> Date conversions for the "с"/"до"
