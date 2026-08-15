@@ -315,6 +315,9 @@ private struct DetectStatusRow: View {
                 Text(text)
                     .font(.caption2)
                     .foregroundStyle(isHovered ? AnyShapeStyle(.white) : AnyShapeStyle(.tertiary))
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .multilineTextAlignment(.leading)
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 8)

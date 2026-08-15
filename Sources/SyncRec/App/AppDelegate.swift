@@ -33,10 +33,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency UNUser
     /// alive across close/reopen instead of tearing it down every time.
     private lazy var settingsWindow: NSWindow = {
         let hostingController = NSHostingController(rootView: SettingsView(settings: controller.settings))
+        // Without this the window can collapse to a bare title bar: replacing
+        // styleMask after creation re-runs layout before SwiftUI has reported
+        // its ideal size (seen live 15.08).
+        hostingController.sizingOptions = [.preferredContentSize]
         let window = NSWindow(contentViewController: hostingController)
         window.styleMask = [.titled, .closable]
         window.title = "Настройки SyncRec"
         window.isReleasedWhenClosed = false
+        window.setContentSize(NSSize(width: 440, height: 580))
         return window
     }()
 
