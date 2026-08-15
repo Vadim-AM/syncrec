@@ -207,6 +207,35 @@ final class NativeWhisper: @unchecked Sendable {
         }
     }
 
+    /// VAD tuned for meeting audio rather than left at its defaults, which
+    /// are built for clipping speech tightly: `speech_pad_ms` of 30 ms cuts
+    /// so close to the detected boundary that a quiet final word gets sliced
+    /// off entirely (measured — a trailing "Попробуем." disappeared, and a
+    /// word right after a pause came back distorted).
+    ///
+    /// A work call is the opposite trade-off from a voice command: dropping
+    /// a word someone actually said is a silent, invisible failure, while a
+    /// little extra silence around a segment costs nothing but a few frames
+    /// of decoding. Hence generous padding, a lower speech threshold (quiet
+    /// or distant speakers on a call still count as speech) and a longer
+    /// silence requirement before a segment is declared over, so a natural
+    /// mid-sentence pause doesn't split the phrase.
+    ///
+    /// Each value can be overridden by an environment variable for
+    /// measurement runs; the defaults here are the ones that shipped.
+    private static func vadParams() -> whisper_vad_params {
+        var params = whisper_vad_default_params()
+        params.threshold = env("SYNCREC_VAD_THRESHOLD").map(Float.init) ?? 0.35
+        params.speech_pad_ms = env("SYNCREC_VAD_PAD_MS").map(Int32.init) ?? 400
+        params.min_silence_duration_ms = env("SYNCREC_VAD_MIN_SILENCE_MS").map(Int32.init) ?? 300
+        return params
+    }
+
+    private static func env(_ name: String) -> Double? {
+        guard let raw = ProcessInfo.processInfo.environment[name] else { return nil }
+        return Double(raw)
+    }
+
     /// Must run on `queue`. `params.language`/`params.vad_model_path` are raw
     /// `UnsafePointer<CChar>?`s into strings handed to nested `withCString`
     /// calls — the whole `whisper_full` call has to happen inside both
@@ -246,7 +275,7 @@ final class NativeWhisper: @unchecked Sendable {
                 // anything about this particular recording.
                 params.vad = true
                 params.vad_model_path = vadPathPtr
-                params.vad_params = whisper_vad_default_params()
+                params.vad_params = Self.vadParams()
 
                 // `samples` can be ~230 MB (an hour at Float32/16kHz) —
                 // handed to whisper_full by reference via this pointer,

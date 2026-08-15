@@ -60,6 +60,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency UNUser
         setupStatusItem()
         setupHotKey()
         runSmokeTestIfRequested()
+        runTranscribeProbeIfRequested()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -393,6 +394,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency UNUser
         }
         intSource.resume()
         sigintSource = intSource
+    }
+
+    /// `--transcribe <file>`: runs one recording through the real
+    /// `NativeWhisper` and prints the text and how long it took, then quits.
+    /// Sibling of `--smoke-test` above — the same idea applied to the other
+    /// half of the app, and the only way to compare transcription settings
+    /// on identical audio without recording something new each time (this is
+    /// how the VAD parameters were chosen; the next thing it's needed for is
+    /// checking behaviour on an hour-long recording, which has never been
+    /// tried). Inert unless the flag is present.
+    private func runTranscribeProbeIfRequested() {
+        let args = CommandLine.arguments
+        guard let index = args.firstIndex(of: "--transcribe"), args.indices.contains(index + 1) else { return }
+        let url = URL(fileURLWithPath: args[index + 1])
+        Task {
+            let whisper = NativeWhisper()
+            let started = Date()
+            do {
+                let text = try await whisper.transcribe(url: url, language: "ru")
+                print("TIME: \(String(format: "%.2f", Date().timeIntervalSince(started)))")
+                print("TEXT: \(text.trimmingCharacters(in: .whitespacesAndNewlines))")
+            } catch {
+                print("ERROR: \(error.localizedDescription)")
+            }
+            exit(0)
+        }
     }
 
     // MARK: - QA smoke test mode
