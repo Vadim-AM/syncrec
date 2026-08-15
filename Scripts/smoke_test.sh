@@ -22,8 +22,17 @@ echo "==> playing test tone in background (~12s)"
 ) &
 PLAYER_PID=$!
 
+echo "==> waiting for any previous instance to fully exit"
+for _ in $(seq 1 20); do
+    pgrep -x SyncRec >/dev/null 2>&1 || break
+    sleep 0.5
+done
+
+# Direct binary launch, not `open --args`: open racing a dying instance can
+# attach to it and silently drop the arguments (seen live 15.08 — the smoke
+# instance came up with empty args and never started recording).
 echo "==> launching SyncRec in smoke-test mode"
-open -a "$APP" --args --smoke-test --duration 10 --output-dir "$OUTPUT_DIR"
+"$APP/Contents/MacOS/SyncRec" --smoke-test --duration 10 --output-dir "$OUTPUT_DIR" &
 
 echo "==> waiting for SyncRec to exit (timeout 60s)"
 EXITED=0
