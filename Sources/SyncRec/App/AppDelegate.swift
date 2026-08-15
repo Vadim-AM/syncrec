@@ -270,7 +270,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency UNUser
             options: []
         )
 
-        UNUserNotificationCenter.current().setNotificationCategories([savedCategory, callCategory])
+        let openNote = UNNotificationAction(
+            identifier: RecordingNotifier.openNoteActionIdentifier,
+            title: "Заметка",
+            options: [.foreground]
+        )
+        let openHtml = UNNotificationAction(
+            identifier: RecordingNotifier.openHtmlActionIdentifier,
+            title: "ТЗ",
+            options: [.foreground]
+        )
+        let packReadyCategory = UNNotificationCategory(
+            identifier: RecordingNotifier.packReadyCategoryIdentifier,
+            actions: [openNote, openHtml],
+            intentIdentifiers: [],
+            options: []
+        )
+
+        UNUserNotificationCenter.current().setNotificationCategories([savedCategory, callCategory, packReadyCategory])
     }
 
     func userNotificationCenter(
@@ -290,10 +307,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency UNUser
         let isStartRecordingAction = response.actionIdentifier == RecordingNotifier.startRecordingActionIdentifier
         let isDefaultTap = response.actionIdentifier == UNNotificationDefaultActionIdentifier
         let isCallCategory = response.notification.request.content.categoryIdentifier == RecordingNotifier.callCategoryIdentifier
+        let isPackReadyCategory = response.notification.request.content.categoryIdentifier == RecordingNotifier.packReadyCategoryIdentifier
+        let isOpenNoteAction = response.actionIdentifier == RecordingNotifier.openNoteActionIdentifier
+        let isOpenHtmlAction = response.actionIdentifier == RecordingNotifier.openHtmlActionIdentifier
 
         if isStartRecordingAction || (isCallCategory && isDefaultTap) {
             Task { @MainActor in
                 await controller.startRecording(startedByDetector: true)
+            }
+        } else if isPackReadyCategory {
+            let userInfo = response.notification.request.content.userInfo
+            if isOpenHtmlAction, let htmlPath = userInfo["htmlPath"] as? String {
+                NSWorkspace.shared.open(URL(fileURLWithPath: htmlPath))
+            } else if isOpenNoteAction || isDefaultTap,
+                      let notePath = userInfo["notePath"] as? String {
+                openInObsidian(notePath: notePath)
             }
         } else if isShowAction || isDefaultTap,
            let path = response.notification.request.content.userInfo["fileURL"] as? String {
@@ -302,6 +330,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency UNUser
         }
         completionHandler()
     }
+
+    /// Opens a decision note in Obsidian via its custom URI scheme, resolving
+    /// `notePath` (absolute) to a vault-relative, percent-encoded `file=`
+    /// param. Anything outside the vault — e.g. a sandboxed test run with
+    /// `SYNCPACK_VAULT` pointed elsewhere — has no meaningful Obsidian URI,
+    /// so it falls back to just revealing the file.
+    private func openInObsidian(notePath: String) {
+        let vaultRoot = "/Users/me/Documents/Vault"
+        guard notePath.hasPrefix(vaultRoot + "/") else {
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: notePath)])
+            return
+        }
+        var relative = String(notePath.dropFirst(vaultRoot.count + 1))
+        if relative.hasSuffix(".md") {
+            relative.removeLast(3)
+        }
+        guard let encoded = relative.addingPercentEncoding(withAllowedCharacters: Self.uriUnreservedCharacters),
+              let url = URL(string: "obsidian://open?vault=Vault&file=\(encoded)") else {
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: notePath)])
+            return
+        }
+        NSWorkspace.shared.open(url)
+    }
+
+    /// RFC 3986 "unreserved" set (ASCII letters/digits + `-_.~`) — everything
+    /// else, including `/`, spaces and Cyrillic, gets percent-encoded. Using
+    /// `.urlQueryAllowed` here would leave `&`/`=`/`+` raw and corrupt the
+    /// query string for any note title that happens to contain them.
+    private static let uriUnreservedCharacters: CharacterSet =
+        CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~")
 
     // MARK: - Signals
 

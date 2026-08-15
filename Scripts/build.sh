@@ -18,6 +18,9 @@ cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/SyncRec"
 cp "Resources/Info.plist" "$APP_DIR/Contents/Info.plist"
 [ -f "Resources/AppIcon.icns" ] && cp "Resources/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 
+cp "Scripts/syncpack.sh" "Scripts/syncpack-prompt.md" "$APP_DIR/Contents/Resources/"
+chmod +x "$APP_DIR/Contents/Resources/syncpack.sh"
+
 BUILD_VERSION="$(date +%Y%m%d.%H%M%S)"
 plutil -replace CFBundleVersion -string "$BUILD_VERSION" "$APP_DIR/Contents/Info.plist"
 

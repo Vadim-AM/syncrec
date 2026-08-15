@@ -67,6 +67,16 @@ struct MenuBarView: View {
                 MenuRow(title: lastRecordingLabel(lastRecording), systemImage: "waveform") {
                     NSWorkspace.shared.activateFileViewerSelecting([lastRecording.url])
                 }
+                Text(packStatusLine)
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .padding(.horizontal, 8)
+                if case .failed(let reason) = controller.packState {
+                    Text(reason)
+                        .font(.caption2)
+                        .foregroundStyle(.red)
+                        .padding(.horizontal, 8)
+                }
             }
 
             if let transcribingName = controller.transcribingName {
@@ -79,6 +89,27 @@ struct MenuBarView: View {
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
+            }
+
+            if controller.packState == .building {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Claude собирает пакет…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+            }
+
+            if controller.lastRecording != nil {
+                MenuRow(title: "Собрать пакет", systemImage: "sparkles") {
+                    guard controller.lastTranscriptURL != nil, controller.packState != .building else { return }
+                    Log.file("ui", "build pack button tapped")
+                    controller.buildPack()
+                }
+                .opacity(packButtonDisabled ? 0.4 : 1.0)
             }
 
             MenuRow(title: "Папка записей", systemImage: "folder") {
@@ -117,6 +148,34 @@ struct MenuBarView: View {
     private func formatSize(_ bytes: Int64) -> String {
         let megabytes = Double(bytes) / 1_048_576.0
         return String(format: "%.1f МБ", megabytes).replacingOccurrences(of: ".", with: ",")
+    }
+
+    /// «Записано ✓ · Транскрипт ✓ · Пакет …» — caption под строкой последней
+    /// записи (виден только пока `lastRecording` не nil, т.е. «Записано»
+    /// всегда истинно в контексте, где эта строка рисуется).
+    private var packStatusLine: String {
+        let transcriptMark: String
+        if controller.lastTranscriptURL != nil {
+            transcriptMark = "✓"
+        } else if controller.transcribingName != nil {
+            transcriptMark = "…"
+        } else {
+            transcriptMark = "—"
+        }
+
+        let packMark: String
+        switch controller.packState {
+        case .none: packMark = "—"
+        case .building: packMark = "…"
+        case .done: packMark = "✓"
+        case .failed: packMark = "✗"
+        }
+
+        return "Записано ✓ · Транскрипт \(transcriptMark) · Пакет \(packMark)"
+    }
+
+    private var packButtonDisabled: Bool {
+        controller.lastTranscriptURL == nil || controller.packState == .building
     }
 
     private var isDetectActive: Bool {

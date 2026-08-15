@@ -29,6 +29,11 @@ final class RecordingController {
     private(set) var lastRecording: (url: URL, duration: TimeInterval, sizeBytes: Int64)?
     /// Имя (без расширения) файла, который сейчас транскрибируется, или nil.
     private(set) var transcribingName: String?
+    /// Путь готового транскрипта последней записи — предпосылка для «Собрать
+    /// пакет». Сбрасывается на каждый новый старт записи.
+    private(set) var lastTranscriptURL: URL?
+    /// Статус последней попытки сборки пакета через SyncPack.
+    private(set) var packState: PackState = .none
     var lastError: String?
 
     // MARK: - Collaborators
@@ -40,6 +45,7 @@ final class RecordingController {
     private let notifier = RecordingNotifier()
     private let callDetector = CallDetector()
     private let transcriber = Transcriber()
+    private let packBuilder = PackBuilder()
 
     // MARK: - Session state
 
@@ -74,6 +80,7 @@ final class RecordingController {
         wireCallbacks()
         wireCallDetector()
         wireTranscriber()
+        wirePackBuilder()
         callDetector.start()
     }
 
@@ -89,6 +96,8 @@ final class RecordingController {
         phase = .starting
         lastError = nil
         isSuspectedSilent = false
+        lastTranscriptURL = nil
+        packState = .none
         disableSuddenTermination()
         armStartingWatchdog()
 
@@ -222,9 +231,19 @@ final class RecordingController {
     }
 
     /// Called from `applicationShouldTerminate` — Quit must not wait on a
-    /// transcription that can run for minutes.
+    /// transcription (or a headless claude run) that can run for minutes.
     func cancelPendingTranscription() {
         transcriber.cancelAll()
+        packBuilder.cancel()
+    }
+
+    /// Kicks off SyncPack for the last recording's transcript. No-op if
+    /// there's no transcript yet or a build is already in flight —
+    /// `packBuilder` runs one job at a time.
+    func buildPack() {
+        guard let transcriptURL = lastTranscriptURL, packState != .building else { return }
+        packState = .building
+        packBuilder.build(transcriptURL: transcriptURL)
     }
 
     // MARK: - Start helpers
@@ -396,11 +415,38 @@ final class RecordingController {
         transcriber.onStateChange = { [weak self] name in
             Task { @MainActor in self?.transcribingName = name }
         }
-        transcriber.onFinished = { [weak self] _, txtURL in
-            Task { @MainActor in self?.notifier.notifyTranscriptReady(txtURL: txtURL) }
+        transcriber.onFinished = { [weak self] audioURL, txtURL in
+            Task { @MainActor in
+                guard let self else { return }
+                // Multi-file output modes queue several transcriptions per
+                // session; only the one for the tracked `lastRecording`
+                // unlocks "Собрать пакет".
+                if audioURL == self.lastRecording?.url {
+                    self.lastTranscriptURL = txtURL
+                }
+                self.notifier.notifyTranscriptReady(txtURL: txtURL)
+            }
         }
         transcriber.onFailed = { [weak self] audioURL, reason in
             Task { @MainActor in self?.notifier.notifyTranscriptFailed(audioURL: audioURL, reason: reason) }
+        }
+    }
+
+    private func wirePackBuilder() {
+        // onStateChange intentionally left unwired: packState already
+        // reflects build progress via buildPack() (.building) and the two
+        // callbacks below — no separate UI-only signal needed.
+        packBuilder.onFinished = { [weak self] note, html in
+            Task { @MainActor in
+                self?.packState = .done(note: note, html: html)
+                self?.notifier.notifyPackReady(noteURL: note, htmlURL: html)
+            }
+        }
+        packBuilder.onFailed = { [weak self] reason in
+            Task { @MainActor in
+                self?.packState = .failed(reason)
+                self?.notifier.notifyPackFailed(reason: reason)
+            }
         }
     }
 

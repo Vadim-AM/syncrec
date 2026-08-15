@@ -9,6 +9,9 @@ final class RecordingNotifier: @unchecked Sendable {
     static let showInFinderActionIdentifier = "SHOW_IN_FINDER"
     static let callCategoryIdentifier = "SYNCREC_CALL"
     static let startRecordingActionIdentifier = "START_RECORDING"
+    static let packReadyCategoryIdentifier = "SYNCREC_PACK_READY"
+    static let openNoteActionIdentifier = "OPEN_NOTE"
+    static let openHtmlActionIdentifier = "OPEN_HTML"
 
     private let logger = Log.logger("RecordingNotifier")
     private var authorizationRequested = false
@@ -93,6 +96,31 @@ final class RecordingNotifier: @unchecked Sendable {
 
         let content = UNMutableNotificationContent()
         content.title = "SyncRec — ошибка транскрипции"
+        content.body = body
+        content.sound = .default
+
+        deliver(content: content, fallbackBody: body, fallbackURL: nil)
+    }
+
+    func notifyPackReady(noteURL: URL, htmlURL: URL) {
+        let body = "Decision-заметка и ТЗ-пакет собраны"
+
+        let content = UNMutableNotificationContent()
+        content.title = "SyncRec — пакет готов"
+        content.body = body
+        content.categoryIdentifier = Self.packReadyCategoryIdentifier
+        content.userInfo = ["notePath": noteURL.path, "htmlPath": htmlURL.path]
+        content.sound = .default
+
+        deliver(content: content, fallbackBody: body, fallbackURL: noteURL)
+    }
+
+    func notifyPackFailed(reason: String) {
+        let truncated = reason.count > 180 ? String(reason.prefix(180)) : reason
+        let body = "Пакет не собрался: \(truncated)"
+
+        let content = UNMutableNotificationContent()
+        content.title = "SyncRec — ошибка сборки пакета"
         content.body = body
         content.sound = .default
 
