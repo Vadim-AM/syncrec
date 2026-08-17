@@ -133,6 +133,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency UNUser
     /// button's screen (8pt margin) — same math either edge of a display.
     private func showPanel() {
         guard let panel, let button = statusItem?.button, let buttonWindow = button.window else { return }
+        // Панель создаётся один раз за запуск, поэтому всё, что должно быть
+        // актуальным на момент открытия, обновляется здесь, а не в onAppear
+        // самой view — та срабатывает единственный раз за жизнь приложения.
+        controller.refreshPendingCount()
         // Content is SwiftUI-sized (NSHostingController auto-syncs the
         // window's frame to the view's ideal size); force that pass to
         // finish before reading panel.frame so the width below is current.

@@ -10,10 +10,12 @@ struct MenuBarView: View {
     var openSettingsAction: () -> Void
 
     @State private var appeared = false
-    /// Считается при открытии панели и после каждой сборки, а не на каждом
-    /// проходе body: это обход каталога записей, и делать его на перерисовку
-    /// таймера записи незачем.
-    @State private var pendingCount = 0
+
+    /// Есть чем управлять: либо свежий транскрипт этой сессии, либо
+    /// накопившиеся на диске.
+    private var showsPackSection: Bool {
+        controller.lastTranscriptURL != nil || controller.pendingTranscriptCount > 0
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -47,10 +49,6 @@ struct MenuBarView: View {
             withAnimation(.easeOut(duration: 0.12)) {
                 appeared = true
             }
-            pendingCount = controller.settings.pendingTranscripts().count
-        }
-        .onChange(of: controller.packState) {
-            pendingCount = controller.settings.pendingTranscripts().count
         }
     }
 
@@ -111,7 +109,10 @@ struct MenuBarView: View {
                 .padding(.vertical, 5)
             }
 
-            if controller.lastRecording != nil {
+            // Раньше весь блок висел на «была ли запись в этой сессии», и
+            // после перезапуска приложения разобрать вчерашнюю встречу было
+            // нечем: транскрипты на диске лежат, а управления нет.
+            if showsPackSection {
                 // Тумблеры прямо над кнопкой, а не в настройках: что нужно от
                 // конкретной встречи, понятно ровно в момент, когда смотришь
                 // на неё. Ходить за этим в отдельное окно — значит собрать
@@ -144,21 +145,26 @@ struct MenuBarView: View {
                 .padding(.horizontal, 10)
                 .padding(.top, 6)
 
-                MenuRow(title: "Собрать пакет", systemImage: "sparkles") {
-                    guard controller.lastTranscriptURL != nil, !controller.isBuildingPacks else { return }
-                    Log.file("ui", "build pack button tapped")
-                    controller.buildPack()
+                if controller.lastTranscriptURL != nil {
+                    MenuRow(title: "Собрать пакет", systemImage: "sparkles") {
+                        guard controller.lastTranscriptURL != nil, !controller.isBuildingPacks else { return }
+                        Log.file("ui", "build pack button tapped")
+                        controller.buildPack()
+                    }
+                    .opacity(packButtonDisabled ? 0.4 : 1.0)
                 }
-                .opacity(packButtonDisabled ? 0.4 : 1.0)
-            }
 
-            if pendingCount > 0 {
-                MenuRow(title: "Разобрать накопившееся · \(pendingCount)", systemImage: "square.stack.3d.up") {
-                    guard !controller.isBuildingPacks else { return }
-                    Log.file("ui", "batch pack button tapped")
-                    controller.buildPendingPacks()
+                if controller.pendingTranscriptCount > 0 {
+                    MenuRow(
+                        title: "Разобрать накопившееся · \(controller.pendingTranscriptCount)",
+                        systemImage: "square.stack.3d.up"
+                    ) {
+                        guard !controller.isBuildingPacks else { return }
+                        Log.file("ui", "batch pack button tapped")
+                        controller.buildPendingPacks()
+                    }
+                    .opacity(controller.isBuildingPacks ? 0.4 : 1.0)
                 }
-                .opacity(controller.isBuildingPacks ? 0.4 : 1.0)
             }
 
             MenuRow(title: "Папка записей", systemImage: "folder") {

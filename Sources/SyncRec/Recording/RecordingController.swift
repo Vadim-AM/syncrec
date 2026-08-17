@@ -44,6 +44,19 @@ final class RecordingController {
     /// переходит в `.done` после каждой встречи, и интерфейс, смотрящий
     /// только на него, гасил бы индикатор на середине очереди.
     var isBuildingPacks: Bool { packState == .building || batchProgress != nil }
+
+    /// Сколько транскриптов ждёт разбора. Живёт здесь, а не в `@State`
+    /// панели: панель создаётся один раз за запуск приложения и дальше только
+    /// показывается и прячется, так что её `onAppear` срабатывает
+    /// единственный раз — счётчик, посчитанный там, к следующему открытию
+    /// уже врал бы.
+    private(set) var pendingTranscriptCount = 0
+
+    /// Пересчитывает счётчик — вызывается при каждом открытии панели и после
+    /// каждой сборки.
+    func refreshPendingCount() {
+        pendingTranscriptCount = settings.pendingTranscripts().count
+    }
     var lastError: String?
 
     // MARK: - Collaborators
@@ -583,6 +596,7 @@ final class RecordingController {
             Task { @MainActor in
                 guard let self else { return }
                 self.settings.markProcessed(transcript)
+                self.refreshPendingCount()
                 self.packState = .done(note: note, html: html)
                 // Во время пачки молчим: десять встреч — это десять
                 // уведомлений подряд, и каждое из них человек не просил.
