@@ -269,8 +269,14 @@ final class RecordingController {
     /// `packBuilder` runs one job at a time.
     func buildPack() {
         guard let transcriptURL = lastTranscriptURL, packState != .building else { return }
+        // Ничего не выбрано — собирать нечего, и молча делать всё было бы
+        // худшим ответом на пустой выбор.
+        guard !settings.packArtifactsValue.isEmpty else {
+            lastError = "Нечего собирать — включи хотя бы заметку или HTML"
+            return
+        }
         packState = .building
-        packBuilder.build(transcriptURL: transcriptURL)
+        packBuilder.build(transcriptURL: transcriptURL, artifacts: settings.packArtifactsValue)
     }
 
     // MARK: - Start helpers

@@ -21,6 +21,9 @@ final class SettingsStore {
         static let callDetectMode = "callDetectMode"
         static let detectWeekdaysOnly = "detectWeekdaysOnly"
         static let detectSnoozeUntil = "detectSnoozeUntil"
+        static let packNote = "packNote"
+        static let packHtml = "packHtml"
+        static let packSpec = "packSpec"
         static let detectFromMinutes = "detectFromMinutes"
         static let detectToMinutes = "detectToMinutes"
         static let hotkeyEnabled = "hotkeyEnabled"
@@ -57,6 +60,31 @@ final class SettingsStore {
     /// Режим автодетекта звонков (Настройки → «Автодетект звонков»).
     var callDetectMode: CallDetectMode {
         didSet { defaults.set(callDetectMode.rawValue, forKey: Keys.callDetectMode) }
+    }
+
+    /// Что входит в пакет. Раздельно, потому что нужны они с разной
+    /// частотой: заметка в волт — почти всегда, ТЗ-блоки — в лучшем случае
+    /// каждой третьей встрече. Просить модель составить ТЗ по статус-синку
+    /// значит просить её выдумать требования, которых не было.
+    var packNote: Bool {
+        didSet { defaults.set(packNote, forKey: Keys.packNote) }
+    }
+
+    var packHtml: Bool {
+        didSet { defaults.set(packHtml, forKey: Keys.packHtml) }
+    }
+
+    var packSpec: Bool {
+        didSet { defaults.set(packSpec, forKey: Keys.packSpec) }
+    }
+
+    /// Значение для переменной окружения скрипта сборки.
+    var packArtifactsValue: String {
+        var parts: [String] = []
+        if packNote { parts.append("note") }
+        if packHtml { parts.append("html") }
+        if packSpec { parts.append("spec") }
+        return parts.joined(separator: ",")
     }
 
     /// До какого момента детект молчит — выставляется кнопкой «Не спрашивать
@@ -136,6 +164,13 @@ final class SettingsStore {
         // defaults only on a fresh install, not overwrite them with the
         // Swift-side zero values every launch.
         detectSnoozeUntil = defaults.object(forKey: Keys.detectSnoozeUntil) as? Date
+
+        // Заметка и HTML включены, ТЗ — нет: включённое по умолчанию ТЗ
+        // означало бы, что на каждой встрече кто-то должен заметить и снять
+        // галочку, иначе в пакет попадут выдуманные требования.
+        packNote = defaults.object(forKey: Keys.packNote) as? Bool ?? true
+        packHtml = defaults.object(forKey: Keys.packHtml) as? Bool ?? true
+        packSpec = defaults.object(forKey: Keys.packSpec) as? Bool ?? false
 
         if defaults.object(forKey: Keys.detectWeekdaysOnly) != nil {
             detectWeekdaysOnly = defaults.bool(forKey: Keys.detectWeekdaysOnly)

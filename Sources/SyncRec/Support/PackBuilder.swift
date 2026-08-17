@@ -24,11 +24,11 @@ final class PackBuilder: @unchecked Sendable {
     var onFailed: ((_ reason: String) -> Void)?
 
     /// Одно задание за раз — вызов при уже идущей сборке молча игнорируется.
-    func build(transcriptURL: URL) {
+    func build(transcriptURL: URL, artifacts: String) {
         queue.async { [weak self] in
             guard let self else { return }
             guard self.currentProcess == nil else { return }
-            self.runJob(for: transcriptURL)
+            self.runJob(for: transcriptURL, artifacts: artifacts)
         }
     }
 
@@ -42,7 +42,7 @@ final class PackBuilder: @unchecked Sendable {
 
     // MARK: - Job (runs on `queue`)
 
-    private func runJob(for transcriptURL: URL) {
+    private func runJob(for transcriptURL: URL, artifacts: String) {
         onStateChange?(true)
 
         guard let scriptPath = Self.resolveScriptPath() else {
@@ -63,6 +63,7 @@ final class PackBuilder: @unchecked Sendable {
         var environment = ProcessInfo.processInfo.environment
         let existingPath = environment["PATH"] ?? ""
         environment["PATH"] = existingPath.isEmpty ? "/opt/homebrew/bin" : "\(existingPath):/opt/homebrew/bin"
+        environment["SYNCPACK_ARTIFACTS"] = artifacts
         process.environment = environment
 
         let stdoutPipe = Pipe()

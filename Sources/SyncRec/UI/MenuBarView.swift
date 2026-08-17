@@ -104,6 +104,27 @@ struct MenuBarView: View {
             }
 
             if controller.lastRecording != nil {
+                // Тумблеры прямо над кнопкой, а не в настройках: что нужно от
+                // конкретной встречи, понятно ровно в момент, когда смотришь
+                // на неё. Ходить за этим в отдельное окно — значит собрать
+                // лишнее и потом удалять.
+                HStack(spacing: 10) {
+                    PackToggle(title: "Заметка", isOn: Binding(
+                        get: { controller.settings.packNote },
+                        set: { controller.settings.packNote = $0 }
+                    ))
+                    PackToggle(title: "HTML", isOn: Binding(
+                        get: { controller.settings.packHtml },
+                        set: { controller.settings.packHtml = $0 }
+                    ))
+                    PackToggle(title: "ТЗ", isOn: Binding(
+                        get: { controller.settings.packSpec },
+                        set: { controller.settings.packSpec = $0 }
+                    ))
+                }
+                .padding(.horizontal, 10)
+                .padding(.top, 2)
+
                 MenuRow(title: "Собрать пакет", systemImage: "sparkles") {
                     guard controller.lastTranscriptURL != nil, controller.packState != .building else { return }
                     Log.file("ui", "build pack button tapped")
@@ -350,5 +371,27 @@ private struct PulsingDot: View {
                     isDim = true
                 }
             }
+    }
+}
+
+/// Компактный переключатель части пакета — размером с текст, чтобы три
+/// штуки помещались в одну строку меню и не превращали панель в форму.
+private struct PackToggle: View {
+    let title: String
+    @Binding var isOn: Bool
+
+    var body: some View {
+        Button {
+            isOn.toggle()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: isOn ? "checkmark.square.fill" : "square")
+                    .foregroundStyle(isOn ? Color.accentColor : Color.secondary)
+                Text(title)
+                    .foregroundStyle(isOn ? Color.primary : Color.secondary)
+            }
+            .font(.system(size: 12))
+        }
+        .buttonStyle(.plain)
     }
 }

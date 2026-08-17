@@ -34,6 +34,12 @@ DESKTOP="${SYNCPACK_DESKTOP:-$HOME/Desktop}"
 # ⛔ Модель qwen3.8 ходит через шим на 11436, а не напрямую в Ollama:
 # её рендерер в Ollama ≤0.32.13 отвергает system-сообщения не в начале, а
 # Claude Code шлёт их именно так (ollama/ollama#17754, фикс в 0.32.14-rc0).
+# Что собирать. Раньше пакет всегда делался целиком, но ТЗ-блоки нужны
+# в лучшем случае каждой третьей встрече: статус-синк или ретро не про
+# требования, и заставлять модель их выдумывать — верный способ получить
+# правдоподобный вымысел в рабочем документе.
+SYNCPACK_ARTIFACTS="${SYNCPACK_ARTIFACTS:-note,html,spec}"
+
 SYNCPACK_BACKEND="${SYNCPACK_BACKEND:-cloud}"
 SYNCPACK_LOCAL_MODEL="${SYNCPACK_LOCAL_MODEL:-qwen3.8:27b-mtp-q8_0}"
 SYNCPACK_LOCAL_URL="${SYNCPACK_LOCAL_URL:-http://localhost:11436}"
@@ -59,13 +65,26 @@ if [ -f "$AUDIO" ]; then
 fi
 
 # Подстановка шаблона: python3, не sed — транскрипт содержит /, &, переносы.
-PROMPT="$(python3 - "$TEMPLATE" "$TRANSCRIPT" "$DATE" "$BASENAME" "$DURATION_MIN" "$VAULT" "$DESKTOP" <<'PY'
+PROMPT="$(python3 - "$TEMPLATE" "$TRANSCRIPT" "$DATE" "$BASENAME" "$DURATION_MIN" "$VAULT" "$DESKTOP" "$SYNCPACK_ARTIFACTS" <<'PY'
 import sys, pathlib
-tpl, transcript, date, name, duration, vault, desktop = sys.argv[1:8]
+tpl, transcript, date, name, duration, vault, desktop, artifacts = sys.argv[1:9]
+
+wanted = {a.strip() for a in artifacts.split(",") if a.strip()}
+lines = []
+if "note" in wanted:
+    lines.append("- **Заметка в волт** (задача 1) — обязательно.")
+if "html" in wanted:
+    lines.append("- **HTML-пакет на Desktop** (задача 3) — обязательно.")
+if "spec" in wanted:
+    lines.append("- **ТЗ-блоки** (задача 2) — если на встрече обсуждали требования; если нет, честно пропусти.")
+else:
+    lines.append("- ТЗ-блоки НЕ нужны: даже если встреча была про требования, не составляй их.")
+artifacts_block = "\n".join(lines)
 text = pathlib.Path(tpl).read_text(encoding="utf-8")
 tr = pathlib.Path(transcript).read_text(encoding="utf-8")
 for key, value in (("{{TRANSCRIPT}}", tr), ("{{DATE}}", date), ("{{AUDIO_NAME}}", name),
-                   ("{{DURATION_MIN}}", duration), ("{{VAULT}}", vault), ("{{DESKTOP}}", desktop)):
+                   ("{{DURATION_MIN}}", duration), ("{{VAULT}}", vault), ("{{DESKTOP}}", desktop),
+                   ("{{ARTIFACTS}}", artifacts_block)):
     text = text.replace(key, value)
 sys.stdout.write(text)
 PY
