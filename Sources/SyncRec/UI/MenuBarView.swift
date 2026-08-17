@@ -144,6 +144,18 @@ struct MenuBarView: View {
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
 
+                // Снятые все три тумблера — состояние, из которого кнопки
+                // сборки ничего не сделают. Раньше это выяснялось только после
+                // нажатия, ошибкой внизу панели; теперь причина видна там же,
+                // где её создают.
+                if nothingSelected {
+                    Text("Выбери, что собрать")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.bottom, 2)
+                }
+
                 // Где считать — рядом с тем, что считать: выбор между облаком
                 // и локальной моделью делается не раз навсегда, а по встрече.
                 // Нужен результат сейчас и с деталями — облако; можно подождать
@@ -174,7 +186,7 @@ struct MenuBarView: View {
                         Log.file("ui", "batch pack button tapped")
                         controller.buildPendingPacks()
                     }
-                    .opacity(controller.isBuildingPacks ? 0.4 : 1.0)
+                    .opacity(batchButtonDisabled ? 0.4 : 1.0)
                 }
 
                 // Разбор и навигация по приложению — разные вещи: без этой
@@ -246,8 +258,17 @@ struct MenuBarView: View {
         return "Записано ✓ · Транскрипт \(transcriptMark) · Пакет \(packMark)"
     }
 
+    /// Ни одной части пакета не выбрано — собирать нечего.
+    private var nothingSelected: Bool {
+        controller.settings.packArtifactsValue.isEmpty
+    }
+
     private var packButtonDisabled: Bool {
-        controller.lastTranscriptURL == nil || controller.isBuildingPacks
+        controller.lastTranscriptURL == nil || controller.isBuildingPacks || nothingSelected
+    }
+
+    private var batchButtonDisabled: Bool {
+        controller.isBuildingPacks || nothingSelected
     }
 
     /// «Claude собирает пакет…» / «Локальная модель разбирает…» /
