@@ -68,6 +68,21 @@ final class SystemAudioCapture: @unchecked Sendable {
 
     var isSuspectedSilent: Bool { silenceDetector.isSuspectedSilent }
 
+    /// Fired when the system channel has been digitally silent long enough to
+    /// be worth telling the person about, and again when sound returns. The
+    /// controller turns the first into a notification: during a call nobody
+    /// watches the menu bar, and a dead tap is otherwise indistinguishable
+    /// from a quiet moment until the recording is over.
+    var onSilenceStarted: (@Sendable () -> Void)? {
+        get { silenceDetector.onSilenceStarted }
+        set { silenceDetector.onSilenceStarted = newValue }
+    }
+
+    var onSilenceEnded: (@Sendable () -> Void)? {
+        get { silenceDetector.onSilenceEnded }
+        set { silenceDetector.onSilenceEnded = newValue }
+    }
+
     // MARK: - Public API (asynchronous, never blocks the caller)
 
     func startAsync(writingTo url: URL, completion: @escaping @Sendable (Result<Void, Error>) -> Void) {

@@ -273,7 +273,7 @@ final class NativeWhisper: @unchecked Sendable {
                 params.progress_callback_user_data = Unmanaged.passUnretained(self).toOpaque()
                 // See `vadModelURL`'s doc — always on, not conditional on
                 // anything about this particular recording.
-                params.vad = true
+                params.vad = ProcessInfo.processInfo.environment["SYNCREC_VAD"] != "off"
                 params.vad_model_path = vadPathPtr
                 params.vad_params = Self.vadParams()
 
@@ -287,8 +287,10 @@ final class NativeWhisper: @unchecked Sendable {
                     outcome = .failure(TranscriptionError.whisperFullFailed(status: status))
                     return
                 }
+                let segmentCount = whisper_full_n_segments(context)
+                Log.file("whisper", "samples=\(samples.count) (\(samples.count / 16000) с), segments=\(segmentCount), vad=\(params.vad)")
                 var text = ""
-                for i in 0..<whisper_full_n_segments(context) {
+                for i in 0..<segmentCount {
                     text += String(cString: whisper_full_get_segment_text(context, i))
                 }
                 outcome = .success(text)

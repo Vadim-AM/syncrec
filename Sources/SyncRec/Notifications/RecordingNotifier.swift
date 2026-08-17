@@ -80,6 +80,25 @@ final class RecordingNotifier: @unchecked Sendable {
 
     /// Fires once, the first time `Transcriber` actually has to download the
     /// recognition weights (never on later launches, once they're on disk).
+    /// The system channel has gone digitally silent mid-recording.
+    ///
+    /// Deliberately a notification and not just the menu-bar hint that existed
+    /// before: during a call nobody looks at the menu bar, and the two causes
+    /// — everyone happens to be quiet, or the tap died — are indistinguishable
+    /// from inside. Only the person can tell, and only if asked at the time.
+    /// Cost of not asking, measured live 17.08: eight minutes of a sixteen
+    /// minute call recorded as silence, discovered after the fact.
+    func notifySystemAudioSilent() {
+        let body = "Собеседников не слышно — проверь, идёт ли звук. Микрофон пишется как обычно."
+
+        let content = UNMutableNotificationContent()
+        content.title = "SyncRec: тишина в системном звуке"
+        content.body = body
+        content.sound = .default
+
+        deliver(content: content, fallbackBody: body, fallbackURL: nil)
+    }
+
     func notifyModelReady() {
         let body = "Модель распознавания речи загружена, транскрипция продолжается"
 

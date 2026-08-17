@@ -39,9 +39,35 @@ final class SilenceDetector: @unchecked Sendable {
         } else {
             silentFrameCount = 0
         }
-        suspected = Double(silentFrameCount) / lastSampleRate >= thresholdSeconds
+        let seconds = Double(silentFrameCount) / lastSampleRate
+        let wasSuspected = suspected
+        suspected = seconds >= thresholdSeconds
+        let crossed = suspected && !wasSuspected
+        let recovered = !suspected && wasSuspected
+        let elapsed = seconds
         lock.unlock()
+
+        // Logged, not just surfaced in the menu bar. A tap that dies mid-call
+        // is invisible: the recording keeps going, the file keeps growing, and
+        // the only sign is a hint on an icon nobody looks at while talking.
+        // Seen live 17.08 — the system channel went to exact zeros at minute 8
+        // of a 16-minute call and nothing was written down, so afterwards
+        // there was no way to tell whether the call had been muted or the
+        // capture had broken.
+        if crossed {
+            Log.file("system", "тишина в системном канале — тап мог умереть")
+            onSilenceStarted?()
+        } else if recovered {
+            Log.file("system", "системный звук вернулся после \(Int(elapsed)) с тишины")
+            onSilenceEnded?()
+        }
     }
+
+    /// Called once when the channel has been digitally silent past the
+    /// threshold, and once when sound returns. Both hops happen on the audio
+    /// callback's thread — hop to the main actor before touching UI.
+    var onSilenceStarted: (@Sendable () -> Void)?
+    var onSilenceEnded: (@Sendable () -> Void)?
 
     var isSuspectedSilent: Bool {
         lock.lock()

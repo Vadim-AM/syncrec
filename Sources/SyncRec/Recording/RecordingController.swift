@@ -410,6 +410,25 @@ final class RecordingController {
         systemCapture.onFailure = { [weak self] error in
             Task { @MainActor in self?.handleSystemFailure(error) }
         }
+        systemCapture.onSilenceStarted = { [weak self] in
+            Task { @MainActor in self?.handleSystemSilence() }
+        }
+    }
+
+    /// The system channel went quiet for longer than the detector's threshold.
+    ///
+    /// Only notifies while actually recording — silence between calls is the
+    /// normal state and warning about it would train the person to dismiss
+    /// this notification, which is the one that matters. No automatic rebuild
+    /// here on purpose: from the samples alone a muted call and a dead tap are
+    /// identical, and tearing down a working capture because everyone paused
+    /// to read a document would be a worse failure than the one being fixed.
+    /// The person knows which it is — this just asks them at the time, instead
+    /// of leaving them to find out from the transcript.
+    private func handleSystemSilence() {
+        guard phase == .recording else { return }
+        Log.file("system", "тишина при активной записи — уведомляю")
+        notifier.notifySystemAudioSilent()
     }
 
     private func wireTranscriber() {
