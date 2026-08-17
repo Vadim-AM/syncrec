@@ -1,6 +1,44 @@
 import Foundation
 import UserNotifications
 
+/// На сколько замолчать детекту звонков. Кнопки прямо на уведомлении: решение
+/// «не сейчас» принимается в ту секунду, когда спросили не вовремя, и уходить
+/// за ним в настройки никто не станет.
+///
+/// Шаги разной природы: «15/30/60 минут» отмеряют кусок дня от текущего
+/// момента, «до завтра» — до ближайшей полуночи, то есть само обнуляется со
+/// сменой даты и не тянется в следующий рабочий день.
+enum SnoozeStep: String, CaseIterable {
+    case minutes15 = "SNOOZE_15"
+    case minutes30 = "SNOOZE_30"
+    case minutes60 = "SNOOZE_60"
+    case endOfDay = "SNOOZE_EOD"
+
+    var title: String {
+        switch self {
+        case .minutes15: return "15 минут"
+        case .minutes30: return "30 минут"
+        case .minutes60: return "1 час"
+        case .endOfDay: return "До завтра"
+        }
+    }
+
+    /// До какого момента молчать. Конец дня считается как начало следующего
+    /// через календарь, а не «плюс 24 часа»: перевод часов и переезд в другой
+    /// пояс не должны сдвигать полночь.
+    func until(from now: Date = Date(), calendar: Calendar = .current) -> Date {
+        switch self {
+        case .minutes15: return now.addingTimeInterval(15 * 60)
+        case .minutes30: return now.addingTimeInterval(30 * 60)
+        case .minutes60: return now.addingTimeInterval(60 * 60)
+        case .endOfDay:
+            let startOfToday = calendar.startOfDay(for: now)
+            return calendar.date(byAdding: .day, value: 1, to: startOfToday)
+                ?? now.addingTimeInterval(12 * 60 * 60)
+        }
+    }
+}
+
 /// Posts "recording saved" / "finalize failed" notifications. Falls back to
 /// `osascript display notification` when UNUserNotificationCenter doesn't
 /// cooperate — a known issue for ad-hoc/self-signed app bundles.
@@ -9,11 +47,10 @@ final class RecordingNotifier: @unchecked Sendable {
     static let showInFinderActionIdentifier = "SHOW_IN_FINDER"
     static let callCategoryIdentifier = "SYNCREC_CALL"
     static let startRecordingActionIdentifier = "START_RECORDING"
-    /// «Не сейчас» на уведомлении о звонке: детект живёт дальше, но молчит
-    /// заданное время. Отдельное действие, а не выключение детекта совсем —
-    /// человек, которого спрашивают не вовремя, обычно не хочет отказаться от
-    /// функции навсегда, он хочет тишины на этот кусок дня.
-    static let snoozeDetectActionIdentifier = "SNOOZE_DETECT"
+    // «Не сейчас» на уведомлении о звонке — это `SnoozeStep`: детект живёт
+    // дальше, но молчит выбранный срок. Отдельные действия, а не выключение
+    // детекта совсем: человек, которого спрашивают не вовремя, обычно не хочет
+    // отказаться от функции навсегда, он хочет тишины на этот кусок дня.
     static let packReadyCategoryIdentifier = "SYNCREC_PACK_READY"
     static let openNoteActionIdentifier = "OPEN_NOTE"
     static let openHtmlActionIdentifier = "OPEN_HTML"

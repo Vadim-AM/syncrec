@@ -285,14 +285,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency UNUser
             title: "Записать",
             options: []
         )
-        let snoozeDetect = UNNotificationAction(
-            identifier: RecordingNotifier.snoozeDetectActionIdentifier,
-            title: "Не спрашивать 2 часа",
-            options: []
-        )
+        // «Записать» первым — на баннере оно и останется кнопкой, остальные
+        // система соберёт под раскрывающимся меню. Шаги вместо одного жёсткого
+        // «2 часа»: сколько нужно тишины, зависит от того, это один неудачный
+        // звонок или весь день такой.
+        let snoozeActions = SnoozeStep.allCases.map { step in
+            UNNotificationAction(identifier: step.rawValue, title: step.title, options: [])
+        }
         let callCategory = UNNotificationCategory(
             identifier: RecordingNotifier.callCategoryIdentifier,
-            actions: [startRecording, snoozeDetect],
+            actions: [startRecording] + snoozeActions,
             intentIdentifiers: [],
             options: []
         )
@@ -338,11 +340,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency UNUser
         let isOpenNoteAction = response.actionIdentifier == RecordingNotifier.openNoteActionIdentifier
         let isOpenHtmlAction = response.actionIdentifier == RecordingNotifier.openHtmlActionIdentifier
 
-        if response.actionIdentifier == RecordingNotifier.snoozeDetectActionIdentifier {
+        if let step = SnoozeStep(rawValue: response.actionIdentifier) {
             Task { @MainActor in
-                let until = Date().addingTimeInterval(2 * 60 * 60)
+                let until = step.until()
                 controller.settings.detectSnoozeUntil = until
-                Log.file("calldetect", "детект отложен до \(until)")
+                Log.file("calldetect", "детект отложен (\(step.title)) до \(until)")
             }
         } else if isStartRecordingAction || (isCallCategory && isDefaultTap) {
             Task { @MainActor in

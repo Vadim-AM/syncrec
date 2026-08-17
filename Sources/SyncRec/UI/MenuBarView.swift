@@ -196,6 +196,16 @@ struct MenuBarView: View {
                     .padding(.vertical, 4)
             }
 
+            // Снять откладывание было нечем: кнопка в уведомлении есть, а
+            // обратной — нигде. С шагом «до завтра» это стало ловушкой на
+            // целый день, поэтому строка появляется ровно на время молчания.
+            if controller.settings.isDetectSnoozed {
+                MenuRow(title: "Вернуть автодетект", systemImage: "bell") {
+                    Log.file("ui", "snooze cancelled from panel")
+                    controller.settings.detectSnoozeUntil = nil
+                }
+            }
+
             MenuRow(title: "Папка записей", systemImage: "folder") {
                 NSWorkspace.shared.open(controller.settings.destinationFolder)
             }
@@ -287,12 +297,17 @@ struct MenuBarView: View {
         return settings.callDetectMode != .off && settings.isWithinDetectionWindow()
     }
 
-    /// «Автодетект: выключен» / «…спрашивать · буд 09:00–18:00» /
-    /// «…записывать · ежедневно 08:00–20:00», плюс « (сейчас вне окна)»,
-    /// если режим включён, но текущее время вне расписания.
+    /// «Автодетект: выключен» / «…спрашивать · буд 9–18» / «…записывать ·
+    /// ежедневно 8–20», плюс « (вне окна)», если режим включён, но текущее
+    /// время вне расписания. Отложенный детект показывает срок молчания:
+    /// иначе человек, нажавший «До завтра», весь день гадает, почему тихо.
     private var detectStatusLine: String {
         let settings = controller.settings
         guard settings.callDetectMode != .off else { return "Автодетект: выключен" }
+
+        if settings.isDetectSnoozed, let until = settings.detectSnoozeUntil {
+            return "Автодетект: молчит до \(snoozeUntilLabel(until))"
+        }
 
         let schedule = settings.detectWeekdaysOnly ? "буд" : "ежедневно"
         // Круглые часы пишем без «:00»: полный формат разрывал строку надвое,
@@ -311,6 +326,18 @@ struct MenuBarView: View {
         let hours = minutesOfDay / 60
         let minutes = minutesOfDay % 60
         return minutes == 0 ? "\(hours)" : String(format: "%d:%02d", hours, minutes)
+    }
+
+    /// «16:45» для сегодняшнего срока, «завтра» — для полуночи и дальше:
+    /// «молчит до 00:00» человек прочитает как «до сегодняшней полуночи»
+    /// и будет прав только формально.
+    private func snoozeUntilLabel(_ date: Date) -> String {
+        let calendar = Calendar.current
+        if calendar.isDateInToday(date) {
+            let components = calendar.dateComponents([.hour, .minute], from: date)
+            return String(format: "%02d:%02d", components.hour ?? 0, components.minute ?? 0)
+        }
+        return "завтра"
     }
 
     private var recordingContent: some View {
