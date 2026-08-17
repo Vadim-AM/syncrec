@@ -35,6 +35,15 @@ final class RecordingController {
     private(set) var lastTranscriptURL: URL?
     /// Статус последней попытки сборки пакета через SyncPack.
     private(set) var packState: PackState = .none
+    /// (сделано, всего) во время пачки; nil — идёт одиночная сборка.
+    private(set) var batchProgress: (done: Int, total: Int)?
+    private var batchSucceeded = 0
+    private var batchFailed = 0
+
+    /// Идёт ли сборка вообще. Одного `packState` мало: внутри пачки он
+    /// переходит в `.done` после каждой встречи, и интерфейс, смотрящий
+    /// только на него, гасил бы индикатор на середине очереди.
+    var isBuildingPacks: Bool { packState == .building || batchProgress != nil }
     var lastError: String?
 
     // MARK: - Collaborators
@@ -276,7 +285,37 @@ final class RecordingController {
             return
         }
         packState = .building
-        packBuilder.build(transcriptURL: transcriptURL, artifacts: settings.packArtifactsValue)
+        packBuilder.build(
+            transcriptURL: transcriptURL,
+            artifacts: settings.packArtifactsValue,
+            backend: settings.packBackend
+        )
+    }
+
+    /// Разбирает все транскрипты, по которым пакет ещё не собирали.
+    ///
+    /// Всегда локально, независимо от переключателя: пачка из десятка встреч —
+    /// это фоновая работа на вечер, и пускать её через облако значит потратить
+    /// лимит на то, что здесь считается бесплатно за минуту на встречу.
+    func buildPendingPacks() {
+        guard packState != .building else { return }
+        guard !settings.packArtifactsValue.isEmpty else {
+            lastError = "Нечего собирать — включи хотя бы заметку или HTML"
+            return
+        }
+
+        let pending = settings.pendingTranscripts()
+        guard !pending.isEmpty else {
+            lastError = "Нет неразобранных транскриптов"
+            return
+        }
+
+        Log.file("syncpack", "batch: \(pending.count) транскриптов, локально")
+        packState = .building
+        batchProgress = (0, pending.count)
+        packBuilder.enqueue(pending.map {
+            PackBuilder.Job(transcriptURL: $0, artifacts: settings.packArtifactsValue, backend: .local)
+        })
     }
 
     // MARK: - Start helpers
@@ -540,19 +579,46 @@ final class RecordingController {
     }
 
     private func wirePackBuilder() {
-        // onStateChange intentionally left unwired: packState already
-        // reflects build progress via buildPack() (.building) and the two
-        // callbacks below — no separate UI-only signal needed.
-        packBuilder.onFinished = { [weak self] note, html in
+        packBuilder.onFinished = { [weak self] transcript, note, html in
             Task { @MainActor in
-                self?.packState = .done(note: note, html: html)
-                self?.notifier.notifyPackReady(noteURL: note, htmlURL: html)
+                guard let self else { return }
+                self.settings.markProcessed(transcript)
+                self.packState = .done(note: note, html: html)
+                // Во время пачки молчим: десять встреч — это десять
+                // уведомлений подряд, и каждое из них человек не просил.
+                // Итог придёт одним сообщением, когда очередь опустеет.
+                if self.batchProgress == nil {
+                    self.notifier.notifyPackReady(noteURL: note, htmlURL: html)
+                } else {
+                    self.batchSucceeded += 1
+                }
             }
         }
-        packBuilder.onFailed = { [weak self] reason in
+        packBuilder.onFailed = { [weak self] transcript, reason in
             Task { @MainActor in
-                self?.packState = .failed(reason)
-                self?.notifier.notifyPackFailed(reason: reason)
+                guard let self else { return }
+                self.packState = .failed(reason)
+                if self.batchProgress == nil {
+                    self.notifier.notifyPackFailed(reason: reason)
+                } else {
+                    self.batchFailed += 1
+                    Log.file("syncpack", "batch: \(transcript.lastPathComponent) — не собрано (\(reason))")
+                }
+            }
+        }
+        packBuilder.onBatchProgress = { [weak self] done, total in
+            Task { @MainActor in self?.batchProgress = (done, total) }
+        }
+        // Очередь опустела: и одиночная сборка, и пачка заканчиваются здесь.
+        packBuilder.onStateChange = { [weak self] isBuilding in
+            Task { @MainActor in
+                guard let self, !isBuilding else { return }
+                if self.batchProgress != nil {
+                    self.notifier.notifyBatchDone(succeeded: self.batchSucceeded, failed: self.batchFailed)
+                    self.batchProgress = nil
+                    self.batchSucceeded = 0
+                    self.batchFailed = 0
+                }
             }
         }
     }

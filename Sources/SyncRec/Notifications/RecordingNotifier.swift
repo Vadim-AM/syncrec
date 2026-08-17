@@ -164,6 +164,24 @@ final class RecordingNotifier: @unchecked Sendable {
         deliver(content: content, fallbackBody: body, fallbackURL: noteURL ?? htmlURL)
     }
 
+    /// Итог пачки — одним сообщением на всю очередь.
+    ///
+    /// Отдельно от `notifyPackReady` именно поэтому: разбор десяти встреч,
+    /// уведомляющий о каждой, — это девять сообщений, которых никто не просил.
+    func notifyBatchDone(succeeded: Int, failed: Int) {
+        var body = "Разобрано встреч: \(succeeded)"
+        if failed > 0 {
+            body += ", не удалось: \(failed)"
+        }
+
+        let content = UNMutableNotificationContent()
+        content.title = "SyncRec — пачка готова"
+        content.body = body
+        content.sound = .default
+
+        deliver(content: content, fallbackBody: body, fallbackURL: nil)
+    }
+
     func notifyPackFailed(reason: String) {
         let truncated = reason.count > 180 ? String(reason.prefix(180)) : reason
         let body = "Пакет не собрался: \(truncated)"

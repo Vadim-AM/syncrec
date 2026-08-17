@@ -1,19 +1,31 @@
 import Foundation
 
-/// Runs `Scripts/syncpack.sh` (bundled into `Contents/Resources`) on a
-/// finished transcript — one job at a time, no queue: `build()` while a run
-/// is already in flight is a no-op. The script shells out to headless
-/// `claude -p`, which can take minutes; an external timer forcibly kills it
-/// if it overruns. All callbacks fire off `queue` — callers hop to
-/// MainActor themselves (same contract as `Transcriber`).
+/// Runs `Scripts/syncpack.sh` (bundled into `Contents/Resources`) on finished
+/// transcripts — strictly one process at a time, with a FIFO queue behind it
+/// so a batch of accumulated meetings can be handed over in one go. The script
+/// takes minutes per meeting (cloud) or about a minute (local model); an
+/// external timer forcibly kills a run that overruns. All callbacks fire off
+/// `queue` — callers hop to MainActor themselves (same contract as
+/// `Transcriber`).
 final class PackBuilder: @unchecked Sendable {
+    /// Одно задание очереди: что разбирать и на чём.
+    struct Job {
+        let transcriptURL: URL
+        let artifacts: String
+        let backend: PackBackend
+    }
+
     private let queue = DispatchQueue(label: "com.syncrec.packbuilder")
     private var currentProcess: Process?
     private var timeoutTimer: DispatchSourceTimer?
+    private var pending: [Job] = []
+    private var batchTotal = 0
+    private var batchDone = 0
     private let logger = Log.logger("PackBuilder")
 
-    /// headless `claude -p` has no hard limit of its own — this is the
-    /// backstop that guarantees Quit/retry never wait forever on it.
+    /// Ни headless `claude -p`, ни локальный разбор своего предела не имеют —
+    /// это тот самый backstop, из-за которого Quit/повтор никогда не ждут
+    /// вечно. Локальному пути с запасом хватает и минуты.
     private static let timeoutSeconds: TimeInterval = 10 * 60
 
     /// true = сборка идёт.
@@ -21,37 +33,81 @@ final class PackBuilder: @unchecked Sendable {
     /// (заметка, html) — пакет собран успешно.
     /// Любой из путей может быть nil: части пакета выбираются тумблерами,
     /// и собрано ровно то, что просили.
-    var onFinished: ((_ note: URL?, _ html: URL?) -> Void)?
+    var onFinished: ((_ transcript: URL, _ note: URL?, _ html: URL?) -> Void)?
     /// Причина неуспеха (текст для уведомления/лога).
-    var onFailed: ((_ reason: String) -> Void)?
+    var onFailed: ((_ transcript: URL, _ reason: String) -> Void)?
+    /// «3 из 7» во время пачки; nil — пачки нет (одиночная сборка).
+    var onBatchProgress: ((_ done: Int, _ total: Int) -> Void)?
 
-    /// Одно задание за раз — вызов при уже идущей сборке молча игнорируется.
-    func build(transcriptURL: URL, artifacts: String) {
+    /// Одиночная сборка. Идёт в ту же очередь: при занятом процессе задание
+    /// не теряется, а ждёт своей очереди — прежнее поведение (молча ничего)
+    /// стоило человеку нажатия впустую.
+    func build(transcriptURL: URL, artifacts: String, backend: PackBackend) {
+        enqueue([Job(transcriptURL: transcriptURL, artifacts: artifacts, backend: backend)])
+    }
+
+    /// Пачка накопившихся встреч — обрабатывается последовательно, по одной.
+    /// Параллелить нечего: локальная модель на этой машине одна, а облачный
+    /// путь параллельными запусками только жжёт лимит быстрее.
+    func enqueue(_ jobs: [Job]) {
         queue.async { [weak self] in
-            guard let self else { return }
-            guard self.currentProcess == nil else { return }
-            self.runJob(for: transcriptURL, artifacts: artifacts)
+            guard let self, !jobs.isEmpty else { return }
+            self.pending.append(contentsOf: jobs)
+            self.batchTotal += jobs.count
+            self.startNextIfIdle()
         }
     }
 
-    /// Terminates whatever's in flight — called on Quit, which must never
-    /// wait minutes on a headless claude run.
+    /// Terminates whatever's in flight and drops the rest of the queue —
+    /// called on Quit, which must never wait minutes on a running job.
     func cancel() {
         queue.async { [weak self] in
-            self?.currentProcess?.terminate()
+            guard let self else { return }
+            self.pending.removeAll()
+            self.batchTotal = 0
+            self.batchDone = 0
+            self.currentProcess?.terminate()
+        }
+    }
+
+    // MARK: - Queue (runs on `queue`)
+
+    private func startNextIfIdle() {
+        guard currentProcess == nil, !pending.isEmpty else { return }
+        let job = pending.removeFirst()
+        runJob(job)
+    }
+
+    /// Задание закончилось (успехом или нет): двигаем счётчик пачки и берём
+    /// следующее. Пока очередь не опустела, `onStateChange(false)` не шлём —
+    /// для человека это одна операция, а не семь мигающих подряд.
+    private func finishJob() {
+        batchDone += 1
+        if batchTotal > 1 {
+            onBatchProgress?(batchDone, batchTotal)
+        }
+
+        if pending.isEmpty {
+            batchTotal = 0
+            batchDone = 0
+            onStateChange?(false)
+        } else {
+            startNextIfIdle()
         }
     }
 
     // MARK: - Job (runs on `queue`)
 
-    private func runJob(for transcriptURL: URL, artifacts: String) {
+    private func runJob(_ job: Job) {
+        let transcriptURL = job.transcriptURL
+        let artifacts = job.artifacts
         onStateChange?(true)
 
         guard let scriptPath = Self.resolveScriptPath() else {
             logger.error("syncpack.sh not found in Resources or $SYNCPACK_SCRIPT")
             Log.file("syncpack", "skip: скрипт не найден в ресурсах")
-            onFailed?("скрипт не найден в ресурсах")
-            onStateChange?(false)
+            onFailed?(transcriptURL, "скрипт не найден в ресурсах")
+            finishJob()
             return
         }
 
@@ -66,6 +122,7 @@ final class PackBuilder: @unchecked Sendable {
         let existingPath = environment["PATH"] ?? ""
         environment["PATH"] = existingPath.isEmpty ? "/opt/homebrew/bin" : "\(existingPath):/opt/homebrew/bin"
         environment["SYNCPACK_ARTIFACTS"] = artifacts
+        environment["SYNCPACK_BACKEND"] = job.backend.rawValue
         process.environment = environment
 
         let stdoutPipe = Pipe()
@@ -93,7 +150,7 @@ final class PackBuilder: @unchecked Sendable {
         }
 
         let startedAt = Date()
-        Log.file("syncpack", "start: /bin/bash \(scriptPath) \(transcriptURL.path)")
+        Log.file("syncpack", "start: \(job.backend.rawValue) \(transcriptURL.lastPathComponent) [\(artifacts)]")
 
         process.terminationHandler = { [weak self] proc in
             stdoutPipe.fileHandleForReading.readabilityHandler = nil
@@ -111,8 +168,8 @@ final class PackBuilder: @unchecked Sendable {
                     let tail = String(data: stderrTail, encoding: .utf8) ?? ""
                     let reason = String(tail.suffix(200))
                     Log.file("syncpack", "FAILED: exit=\(proc.terminationStatus)")
-                    self.onFailed?(reason.isEmpty ? "exit \(proc.terminationStatus)" : reason)
-                    self.onStateChange?(false)
+                    self.onFailed?(transcriptURL, reason.isEmpty ? "exit \(proc.terminationStatus)" : reason)
+                    self.finishJob()
                     return
                 }
 
@@ -124,13 +181,17 @@ final class PackBuilder: @unchecked Sendable {
                 let htmlPath = Self.extractPath(prefix: "HTML: ", from: output)
                 guard notePath != nil || htmlPath != nil else {
                     Log.file("syncpack", "FAILED: не удалось разобрать пути из вывода скрипта")
-                    self.onFailed?("не удалось разобрать пути из вывода скрипта")
-                    self.onStateChange?(false)
+                    self.onFailed?(transcriptURL, "не удалось разобрать пути из вывода скрипта")
+                    self.finishJob()
                     return
                 }
 
-                self.onFinished?(notePath.map(URL.init(fileURLWithPath:)), htmlPath.map(URL.init(fileURLWithPath:)))
-                self.onStateChange?(false)
+                self.onFinished?(
+                    transcriptURL,
+                    notePath.map(URL.init(fileURLWithPath:)),
+                    htmlPath.map(URL.init(fileURLWithPath:))
+                )
+                self.finishJob()
             }
         }
 
@@ -141,8 +202,8 @@ final class PackBuilder: @unchecked Sendable {
             currentProcess = nil
             logger.error("Failed to launch syncpack.sh: \(error, privacy: .public)")
             Log.file("syncpack", "launch FAILED: \(error.localizedDescription)")
-            onFailed?("не удалось запустить скрипт: \(error.localizedDescription)")
-            onStateChange?(false)
+            onFailed?(transcriptURL, "не удалось запустить скрипт: \(error.localizedDescription)")
+            finishJob()
             return
         }
 

@@ -10,6 +10,10 @@ struct MenuBarView: View {
     var openSettingsAction: () -> Void
 
     @State private var appeared = false
+    /// Считается при открытии панели и после каждой сборки, а не на каждом
+    /// проходе body: это обход каталога записей, и делать его на перерисовку
+    /// таймера записи незачем.
+    @State private var pendingCount = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -43,6 +47,10 @@ struct MenuBarView: View {
             withAnimation(.easeOut(duration: 0.12)) {
                 appeared = true
             }
+            pendingCount = controller.settings.pendingTranscripts().count
+        }
+        .onChange(of: controller.packState) {
+            pendingCount = controller.settings.pendingTranscripts().count
         }
     }
 
@@ -91,11 +99,11 @@ struct MenuBarView: View {
                 .padding(.vertical, 5)
             }
 
-            if controller.packState == .building {
+            if controller.isBuildingPacks {
                 HStack(spacing: 8) {
                     ProgressView()
                         .controlSize(.small)
-                    Text("Claude собирает пакет…")
+                    Text(buildingStatusLine)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -125,12 +133,32 @@ struct MenuBarView: View {
                 .padding(.horizontal, 10)
                 .padding(.top, 2)
 
+                // Где считать — рядом с тем, что считать: выбор между облаком
+                // и локальной моделью делается не раз навсегда, а по встрече.
+                // Нужен результат сейчас и с деталями — облако; можно подождать
+                // минуту и не тратить лимит — локально.
+                BackendPicker(backend: Binding(
+                    get: { controller.settings.packBackend },
+                    set: { controller.settings.packBackend = $0 }
+                ))
+                .padding(.horizontal, 10)
+                .padding(.top, 6)
+
                 MenuRow(title: "Собрать пакет", systemImage: "sparkles") {
-                    guard controller.lastTranscriptURL != nil, controller.packState != .building else { return }
+                    guard controller.lastTranscriptURL != nil, !controller.isBuildingPacks else { return }
                     Log.file("ui", "build pack button tapped")
                     controller.buildPack()
                 }
                 .opacity(packButtonDisabled ? 0.4 : 1.0)
+            }
+
+            if pendingCount > 0 {
+                MenuRow(title: "Разобрать накопившееся · \(pendingCount)", systemImage: "square.stack.3d.up") {
+                    guard !controller.isBuildingPacks else { return }
+                    Log.file("ui", "batch pack button tapped")
+                    controller.buildPendingPacks()
+                }
+                .opacity(controller.isBuildingPacks ? 0.4 : 1.0)
             }
 
             MenuRow(title: "Папка записей", systemImage: "folder") {
@@ -196,7 +224,18 @@ struct MenuBarView: View {
     }
 
     private var packButtonDisabled: Bool {
-        controller.lastTranscriptURL == nil || controller.packState == .building
+        controller.lastTranscriptURL == nil || controller.isBuildingPacks
+    }
+
+    /// «Claude собирает пакет…» / «Локальная модель разбирает…» /
+    /// «Разбираю пачку · 3 из 7».
+    private var buildingStatusLine: String {
+        if let progress = controller.batchProgress {
+            return "Разбираю пачку · \(progress.done) из \(progress.total)"
+        }
+        return controller.settings.packBackend == .local
+            ? "Локальная модель разбирает…"
+            : "Claude собирает пакет…"
     }
 
     private var isDetectActive: Bool {
@@ -371,6 +410,38 @@ private struct PulsingDot: View {
                     isDim = true
                 }
             }
+    }
+}
+
+/// Где считать разбор. Сегменты, а не третий чекбокс в ряду тумблеров:
+/// «облако/локально» — это выбор одного из двух, а не ещё одна включаемая
+/// часть пакета, и путать эти два вида выбора одинаковым видом нельзя.
+private struct BackendPicker: View {
+    @Binding var backend: PackBackend
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(PackBackend.allCases, id: \.self) { option in
+                let isSelected = backend == option
+                Text(option.title)
+                    .font(.system(size: 11.5, weight: isSelected ? .semibold : .regular))
+                    .foregroundStyle(isSelected ? Color.white : Color.secondary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3)
+                    .background(
+                        RoundedRectangle(cornerRadius: 5)
+                            .fill(isSelected ? Color.accentColor : Color.clear)
+                    )
+                    .contentShape(Rectangle())
+                    .onTapGesture { backend = option }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(2)
+        .background(
+            RoundedRectangle(cornerRadius: 7)
+                .fill(Color.secondary.opacity(0.12))
+        )
     }
 }
 

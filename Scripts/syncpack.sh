@@ -25,28 +25,28 @@ TEMPLATE="$SCRIPT_DIR/syncpack-prompt.md"
 VAULT="${SYNCPACK_VAULT:-$HOME/Documents/Vault}"
 DESKTOP="${SYNCPACK_DESKTOP:-$HOME/Desktop}"
 
-# Где считать: облако (подписка Claude) или локальная модель через Ollama.
-# Переключается переменной SYNCPACK_BACKEND — приложение выставляет её по
-# выбору человека. Локальный путь использует тот же claude CLI, просто
-# направленный на локальный сервер: так промпт, инструменты и разбор ответа
-# остаются одни и те же, и расходятся только адрес и модель.
-#
-# ⛔ Модель qwen3.8 ходит через шим на 11436, а не напрямую в Ollama:
-# её рендерер в Ollama ≤0.32.13 отвергает system-сообщения не в начале, а
-# Claude Code шлёт их именно так (ollama/ollama#17754, фикс в 0.32.14-rc0).
 # Что собирать. Раньше пакет всегда делался целиком, но ТЗ-блоки нужны
 # в лучшем случае каждой третьей встрече: статус-синк или ретро не про
 # требования, и заставлять модель их выдумывать — верный способ получить
 # правдоподобный вымысел в рабочем документе.
 SYNCPACK_ARTIFACTS="${SYNCPACK_ARTIFACTS:-note,html,spec}"
 
+# Где считать: облако (подписка Claude) или локальная модель.
+#
+# Локальный путь — отдельный скрипт с прямым запросом в Ollama, а НЕ тот же
+# claude CLI, направленный на локальный сервер. Так пробовали 17.08: клиент
+# тащит свой системный промпт с описаниями инструментов и ждёт ответ формата
+# Anthropic, локальная модель в контракт не попадает — прогон висел 17 минут и
+# не создал ни одного файла. Прямой запрос той же модели: 66 секунд.
 SYNCPACK_BACKEND="${SYNCPACK_BACKEND:-cloud}"
 SYNCPACK_LOCAL_MODEL="${SYNCPACK_LOCAL_MODEL:-qwen3.8:27b-mtp-q8_0}"
-SYNCPACK_LOCAL_URL="${SYNCPACK_LOCAL_URL:-http://localhost:11436}"
+SYNCPACK_LOCAL_URL="${SYNCPACK_LOCAL_URL:-http://localhost:11434}"
 
-CLAUDE_BIN="$(command -v claude || true)"
-[ -n "$CLAUDE_BIN" ] || CLAUDE_BIN="/opt/homebrew/bin/claude"
-[ -x "$CLAUDE_BIN" ] || { echo "error: claude CLI not found" >&2; exit 1; }
+if [ "$SYNCPACK_BACKEND" != "local" ]; then
+    CLAUDE_BIN="$(command -v claude || true)"
+    [ -n "$CLAUDE_BIN" ] || CLAUDE_BIN="/opt/homebrew/bin/claude"
+    [ -x "$CLAUDE_BIN" ] || { echo "error: claude CLI not found" >&2; exit 1; }
+fi
 
 # Дата встречи — из имени файла sync_YYYY-MM-DD_HHMM.*, иначе mtime файла.
 BASENAME="$(basename "$TRANSCRIPT" .txt)"
@@ -62,6 +62,27 @@ DURATION_MIN="?"
 if [ -f "$AUDIO" ]; then
     SECS="$(afinfo "$AUDIO" 2>/dev/null | awk '/estimated duration/{print int($3)}')"
     [ -n "$SECS" ] && DURATION_MIN="$(( (SECS + 59) / 60 ))"
+fi
+
+# Локальная сборка — отдельный путь целиком: свой промпт (без описаний
+# инструментов), структурный ответ по JSON-схеме и рендер файлов на нашей
+# стороне. Общее с облачным путём только вход и выходной контракт.
+if [ "$SYNCPACK_BACKEND" = "local" ]; then
+    LOCAL_SCRIPT="$SCRIPT_DIR/syncpack_local.py"
+    [ -f "$LOCAL_SCRIPT" ] || { echo "error: syncpack_local.py not found: $LOCAL_SCRIPT" >&2; exit 1; }
+    LOCAL_ARGS=(
+        "$TRANSCRIPT"
+        --date "$DATE"
+        --duration "$DURATION_MIN"
+        --audio-name "$BASENAME"
+        --vault "$VAULT"
+        --desktop "$DESKTOP"
+        --artifacts "$SYNCPACK_ARTIFACTS"
+        --model "$SYNCPACK_LOCAL_MODEL"
+        --url "$SYNCPACK_LOCAL_URL"
+    )
+    [ "$DRY_RUN" = "--dry-run" ] && LOCAL_ARGS+=(--dry-run)
+    exec /usr/bin/python3 "$LOCAL_SCRIPT" "${LOCAL_ARGS[@]}"
 fi
 
 # Подстановка шаблона: python3, не sed — транскрипт содержит /, &, переносы.
@@ -97,21 +118,7 @@ fi
 
 echo "==> syncpack: date=$DATE audio=$BASENAME duration=${DURATION_MIN}min vault=$VAULT" >&2
 
-if [ "$SYNCPACK_BACKEND" = "local" ]; then
-    # Шим поднимаем лениво — как это делает обёртка claude-local-27b.
-    if ! curl -s -m 1 -o /dev/null "$SYNCPACK_LOCAL_URL/api/version" 2>/dev/null; then
-        nohup "$HOME/.local/bin/ollama-sysfix-proxy" >/tmp/syncpack-proxy.log 2>&1 &
-        sleep 1
-    fi
-    export ANTHROPIC_BASE_URL="$SYNCPACK_LOCAL_URL"
-    export ANTHROPIC_AUTH_TOKEN="ollama"
-    # Локальный prefill длинного транскрипта — это минуты до первого байта.
-    export API_TIMEOUT_MS=1800000
-    MODEL_ARGS=(--model "$SYNCPACK_LOCAL_MODEL")
-    echo "==> syncpack: локально на $SYNCPACK_LOCAL_MODEL" >&2
-else
-    MODEL_ARGS=(--model claude-opus-5 --max-budget-usd 2)
-fi
+MODEL_ARGS=(--model claude-opus-5 --max-budget-usd 2)
 
 OUTPUT="$("$CLAUDE_BIN" -p "$PROMPT" \
     --add-dir "$(dirname "$TRANSCRIPT")" \
