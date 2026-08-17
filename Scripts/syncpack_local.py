@@ -59,14 +59,27 @@ SYSTEM_PROMPT = """\
 Правила:
 1. Не выдумывай. Каждое решение, задача, участник, цифра - только из транскрипта.
    Прозвучало неуверенно или обрывочно - это открытый пункт, а не решение.
-2. Транскрипт распознан автоматически (whisper) и содержит ошибки:
+2. У каждого решения и каждой задачи есть поле evidence - ДОСЛОВНЫЙ кусок
+   транскрипта (5-15 слов), на котором пункт держится. Копируй буквально,
+   не пересказывай. Не можешь найти такой кусок - значит пункта не было,
+   не пиши его.
+3. Условия («если», «пока», «до тех пор») переноси в ту же сторону, в какую
+   они сказаны. Перед тем как записать «если X, то Y», найди это место в
+   транскрипте и перечитай: перепутанные ветки опаснее пропущенных.
+4. Имя исполнителя ставь, только если человеку поручили вслух или он сам
+   взял задачу. Упомянут в разговоре - это НЕ значит, что он исполнитель.
+   Говорящий от первого лица («я сегодня сделаю») по имени обычно не назван -
+   пиши «не назван» и вынеси вопрос в открытые пункты.
+5. participants - только реально прозвучавшие имена. Никого не назвали -
+   оставь список пустым, не пиши в него «не назван».
+6. Транскрипт распознан автоматически (whisper) и содержит ошибки:
    Восстанавливай
    по смыслу, но не достраивай факты.
-3. Имя исполнителя пиши, только если оно реально прозвучало. Не прозвучало -
-   пиши «не назван» и вынеси это в открытые пункты.
-4. Язык - русский. Технические термины и идентификаторы - как есть.
-5. Пунктуация: обычный дефис « - » вместо длинного тире.
-6. Без вступлений и пояснений вокруг JSON: только сам объект.
+7. open_questions - конкретные вопросы по существу встречи. Не пиши в них
+   «статус не назван», «что-то ещё» и прочие заглушки.
+8. Язык - русский. Технические термины и идентификаторы - как есть.
+9. Пунктуация: обычный дефис « - » вместо длинного тире.
+10. Без вступлений и пояснений вокруг JSON: только сам объект.
 """
 
 USER_TEMPLATE = """\
@@ -78,8 +91,9 @@ USER_TEMPLATE = """\
 - participants: имена участников, прозвучавшие в разговоре
 - context: 2-4 предложения о том, зачем собирались и в чём был вопрос
 - decisions: то, о чём договорились. title - ключевой термин решения
-  (3-6 слов), detail - суть в 1-3 предложениях
-- tasks: кому что делать. assignee - имя, what - формулировка задачи
+  (3-6 слов), detail - суть в 1-3 предложениях, evidence - дословная цитата
+- tasks: кому что делать. assignee - имя, what - формулировка задачи,
+  evidence - дословная цитата, где эту задачу дали или взяли
 - open_questions: нерешённое, неуверенное, повисшее{spec_hint}
 
 === ТРАНСКРИПТ ===
@@ -108,6 +122,10 @@ def build_schema(artifacts: set[str]) -> dict:
             "topic": {"type": "string"},
             "participants": string_list,
             "context": {"type": "string"},
+            # evidence — дословная опора пункта в транскрипте. Нужна дважды:
+            # она дисциплинирует модель на этапе ответа (нечего процитировать —
+            # нечего и писать) и позволяет потом механически проверить, что
+            # пункт не выдуман. В заметку не попадает, живёт только в проверке.
             "decisions": {
                 "type": "array",
                 "items": {
@@ -115,8 +133,9 @@ def build_schema(artifacts: set[str]) -> dict:
                     "properties": {
                         "title": {"type": "string"},
                         "detail": {"type": "string"},
+                        "evidence": {"type": "string"},
                     },
-                    "required": ["title", "detail"],
+                    "required": ["title", "detail", "evidence"],
                 },
             },
             "tasks": {
@@ -126,8 +145,9 @@ def build_schema(artifacts: set[str]) -> dict:
                     "properties": {
                         "assignee": {"type": "string"},
                         "what": {"type": "string"},
+                        "evidence": {"type": "string"},
                     },
-                    "required": ["assignee", "what"],
+                    "required": ["assignee", "what", "evidence"],
                 },
             },
             "open_questions": string_list,
@@ -183,7 +203,10 @@ def call_ollama(url: str, model: str, system: str, user: str, schema: dict, num_
         "options": {
             "num_ctx": num_ctx,
             "num_predict": MAX_OUTPUT_TOKENS,
-            "temperature": 0.3,
+            # Разбор встречи — работа фактологическая: разнообразие
+            # формулировок здесь ничего не стоит, а разнообразие фактов стоит
+            # дорого.
+            "temperature": 0.1,
         },
     }
 
@@ -242,6 +265,52 @@ def safe_filename(text: str) -> str:
     """Имя .md-заметки: волт живёт в git и синкается, слэши и двоеточия здесь ни к чему."""
     cleaned = re.sub(r'[/\\:*?"<>|]', " ", text)
     return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def normalize_for_match(text: str) -> str:
+    """Схлопывает регистр, пунктуацию и пробелы — всё, в чём цитата может
+    разойтись с оригиналом безобидно."""
+    lowered = text.lower().replace("ё", "е")
+    return re.sub(r"[^а-яa-z0-9]+", " ", lowered).strip()
+
+
+def evidence_is_grounded(evidence: str, transcript_normalized: str) -> bool:
+    """Есть ли цитата в транскрипте.
+
+    Точное вхождение — основной случай. Если не совпало, проверяем окно из
+    первых пяти слов: модель часто дописывает к дословному началу свой хвост,
+    и считать такой пункт выдуманным было бы неправдой. Пять слов подряд —
+    уже не совпадение случайно.
+    """
+    normalized = normalize_for_match(evidence)
+    if len(normalized) < 8:
+        return False
+    if normalized in transcript_normalized:
+        return True
+    words = normalized.split()
+    if len(words) >= 5:
+        return " ".join(words[:5]) in transcript_normalized
+    return False
+
+
+def check_evidence(data: dict, transcript: str) -> tuple[int, int, list[str]]:
+    """(подтверждено, всего, список неподтверждённых) по решениям и задачам."""
+    transcript_normalized = normalize_for_match(transcript)
+    grounded = 0
+    total = 0
+    unsupported: list[str] = []
+
+    for kind, key in (("решение", "decisions"), ("задача", "tasks")):
+        for item in data.get(key) or []:
+            total += 1
+            evidence = item.get("evidence", "")
+            if evidence_is_grounded(evidence, transcript_normalized):
+                grounded += 1
+            else:
+                label = item.get("title") or item.get("what") or "?"
+                unsupported.append(f"{kind}: {label[:60]}")
+
+    return grounded, total, unsupported
 
 
 def unique_path(path: pathlib.Path) -> pathlib.Path:
@@ -602,6 +671,15 @@ def main() -> int:
         f"решений {len(data.get('decisions') or [])}, задач {len(data.get('tasks') or [])}",
         file=sys.stderr,
     )
+
+    # Проверка опор — диагностика, а не вето: цитата может быть верной по сути,
+    # но пересказанной, и молча выбрасывать за это настоящее решение хуже, чем
+    # показать цифру человеку.
+    grounded, total, unsupported = check_evidence(data, transcript)
+    if total:
+        print(f"==> syncpack: цитатами подтверждено {grounded} из {total}", file=sys.stderr)
+        for item in unsupported:
+            print(f"    без опоры — {item}", file=sys.stderr)
 
     vault = pathlib.Path(args.vault)
     desktop = pathlib.Path(args.desktop)

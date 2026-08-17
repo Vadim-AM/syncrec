@@ -173,6 +173,17 @@ final class PackBuilder: @unchecked Sendable {
                     return
                 }
 
+                // Локальный разбор считает, сколько пунктов подтверждено
+                // дословной цитатой из транскрипта. Строка стоит того, чтобы
+                // лежать в логе и на успешных прогонах: падение этой доли —
+                // первый признак, что модель начала сочинять.
+                let stderrText = String(data: stderrTail, encoding: .utf8) ?? ""
+                if let line = stderrText
+                    .split(separator: "\n")
+                    .last(where: { $0.contains("цитатами подтверждено") }) {
+                    Log.file("syncpack", String(line.drop(while: { $0 != "ц" })))
+                }
+
                 let output = String(data: stdoutData, encoding: .utf8) ?? ""
                 // Собрано может быть и что-то одно — части пакета выбираются
                 // тумблерами. Провал теперь означает «не собрано ничего», а
