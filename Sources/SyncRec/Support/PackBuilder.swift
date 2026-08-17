@@ -19,7 +19,9 @@ final class PackBuilder: @unchecked Sendable {
     /// true = сборка идёт.
     var onStateChange: ((Bool) -> Void)?
     /// (заметка, html) — пакет собран успешно.
-    var onFinished: ((_ note: URL, _ html: URL) -> Void)?
+    /// Любой из путей может быть nil: части пакета выбираются тумблерами,
+    /// и собрано ровно то, что просили.
+    var onFinished: ((_ note: URL?, _ html: URL?) -> Void)?
     /// Причина неуспеха (текст для уведомления/лога).
     var onFailed: ((_ reason: String) -> Void)?
 
@@ -115,15 +117,19 @@ final class PackBuilder: @unchecked Sendable {
                 }
 
                 let output = String(data: stdoutData, encoding: .utf8) ?? ""
-                guard let notePath = Self.extractPath(prefix: "NOTE: ", from: output),
-                      let htmlPath = Self.extractPath(prefix: "HTML: ", from: output) else {
+                // Собрано может быть и что-то одно — части пакета выбираются
+                // тумблерами. Провал теперь означает «не собрано ничего», а
+                // не «собрано не всё».
+                let notePath = Self.extractPath(prefix: "NOTE: ", from: output)
+                let htmlPath = Self.extractPath(prefix: "HTML: ", from: output)
+                guard notePath != nil || htmlPath != nil else {
                     Log.file("syncpack", "FAILED: не удалось разобрать пути из вывода скрипта")
                     self.onFailed?("не удалось разобрать пути из вывода скрипта")
                     self.onStateChange?(false)
                     return
                 }
 
-                self.onFinished?(URL(fileURLWithPath: notePath), URL(fileURLWithPath: htmlPath))
+                self.onFinished?(notePath.map(URL.init(fileURLWithPath:)), htmlPath.map(URL.init(fileURLWithPath:)))
                 self.onStateChange?(false)
             }
         }
@@ -192,6 +198,8 @@ final class PackBuilder: @unchecked Sendable {
 enum PackState: Equatable {
     case none
     case building
-    case done(note: URL, html: URL)
+    /// Любой из путей может отсутствовать — собирается ровно то, что выбрано
+    /// тумблерами над кнопкой.
+    case done(note: URL?, html: URL?)
     case failed(String)
 }

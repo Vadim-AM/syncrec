@@ -122,21 +122,38 @@ OUTPUT="$("$CLAUDE_BIN" -p "$PROMPT" \
     "${MODEL_ARGS[@]}" \
     --output-format text)"
 
-# Контракт: где-то в выводе обязаны быть обе строки; грепаем по всему stdout,
-# не доверяя модели соблюсти «только эти строки» буквально.
+# Контракт: в выводе обязаны быть строки для того, что просили собрать —
+# и только для него. Требовать обе строки безусловно нельзя с тех пор, как
+# части пакета выбираются тумблерами: модель, честно собравшая одну заметку,
+# получала «нарушение контракта» за отсутствие HTML, которого у неё не
+# просили. Грепаем по всему stdout, не доверяя модели соблюсти «только эти
+# строки» буквально.
 NOTE_LINE="$(echo "$OUTPUT" | grep -E '^NOTE: ' | tail -1 || true)"
 HTML_LINE="$(echo "$OUTPUT" | grep -E '^HTML: ' | tail -1 || true)"
 
-if [ -z "$NOTE_LINE" ] || [ -z "$HTML_LINE" ]; then
-    echo "error: output contract violated (no NOTE:/HTML: lines); full output follows" >&2
+MISSING=""
+case ",$SYNCPACK_ARTIFACTS," in
+    *,note,*) [ -z "$NOTE_LINE" ] && MISSING="$MISSING NOTE" ;;
+esac
+case ",$SYNCPACK_ARTIFACTS," in
+    *,html,*) [ -z "$HTML_LINE" ] && MISSING="$MISSING HTML" ;;
+esac
+
+if [ -n "$MISSING" ]; then
+    echo "error: output contract violated (нет строк:$MISSING); full output follows" >&2
     echo "$OUTPUT" >&2
     exit 2
 fi
 
 NOTE_PATH="${NOTE_LINE#NOTE: }"
 HTML_PATH="${HTML_LINE#HTML: }"
-[ -f "$NOTE_PATH" ] || { echo "error: reported note does not exist: $NOTE_PATH" >&2; exit 3; }
-[ -f "$HTML_PATH" ] || { echo "error: reported html does not exist: $HTML_PATH" >&2; exit 3; }
+
+# Проверяем существование только того, о чём модель отчиталась. Раньше
+# проверялись оба пути безусловно, и сборка одной заметки падала с «reported
+# html does not exist: » — с пустым путём в сообщении, потому что HTML никто
+# и не просил.
+[ -z "$NOTE_LINE" ] || [ -f "$NOTE_PATH" ] || { echo "error: reported note does not exist: $NOTE_PATH" >&2; exit 3; }
+[ -z "$HTML_LINE" ] || [ -f "$HTML_PATH" ] || { echo "error: reported html does not exist: $HTML_PATH" >&2; exit 3; }
 
 echo "$NOTE_LINE"
 echo "$HTML_LINE"

@@ -139,17 +139,29 @@ final class RecordingNotifier: @unchecked Sendable {
         deliver(content: content, fallbackBody: body, fallbackURL: nil)
     }
 
-    func notifyPackReady(noteURL: URL, htmlURL: URL) {
-        let body = "Decision-заметка и ТЗ-пакет собраны"
+    /// Уведомление называет то, что действительно собрано: части пакета
+    /// выбираются тумблерами, и обещать «заметку и пакет», когда собрана одна
+    /// заметка, значит врать в интерфейсе о собственной работе.
+    func notifyPackReady(noteURL: URL?, htmlURL: URL?) {
+        let body: String
+        switch (noteURL, htmlURL) {
+        case (.some, .some): body = "Заметка в волт и HTML-пакет собраны"
+        case (.some, .none): body = "Заметка в волт собрана"
+        case (.none, .some): body = "HTML-пакет собран"
+        case (.none, .none): return
+        }
 
         let content = UNMutableNotificationContent()
         content.title = "SyncRec — пакет готов"
         content.body = body
         content.categoryIdentifier = Self.packReadyCategoryIdentifier
-        content.userInfo = ["notePath": noteURL.path, "htmlPath": htmlURL.path]
+        var info: [String: String] = [:]
+        if let noteURL { info["notePath"] = noteURL.path }
+        if let htmlURL { info["htmlPath"] = htmlURL.path }
+        content.userInfo = info
         content.sound = .default
 
-        deliver(content: content, fallbackBody: body, fallbackURL: noteURL)
+        deliver(content: content, fallbackBody: body, fallbackURL: noteURL ?? htmlURL)
     }
 
     func notifyPackFailed(reason: String) {
