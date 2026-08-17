@@ -85,6 +85,8 @@ final class RecordingController {
     /// быстро, но молчит, когда человек слушает — а слушает он половину
     /// разговора.
     private var systemSilentSince: Date?
+    /// Уведомление о неподнимающемся канале — один раз за сессию записи.
+    private var notifiedAboutSilence = false
     private let systemLevelBox = LevelMeter()
 
     init(settings: SettingsStore = SettingsStore()) {
@@ -108,6 +110,9 @@ final class RecordingController {
         phase = .starting
         lastError = nil
         isSuspectedSilent = false
+        systemSilentSince = nil
+        systemSilenceRebuilds = 0
+        notifiedAboutSilence = false
         lastTranscriptURL = nil
         packState = .none
         disableSuddenTermination()
@@ -442,6 +447,7 @@ final class RecordingController {
             Task { @MainActor in
                 self?.systemSilentSince = nil
                 self?.systemSilenceRebuilds = 0
+                self?.notifiedAboutSilence = false
             }
         }
     }
@@ -479,19 +485,26 @@ final class RecordingController {
         let silentFor = now.timeIntervalSince(systemSilentSince ?? now)
         let looksBroken = speakingRecently || silentFor > 60
 
-        if looksBroken, systemSilenceRebuilds < 3 {
-            systemSilenceRebuilds += 1
-            let reason = speakingRecently ? "микрофон слышит" : "тишина \(Int(silentFor)) с"
-            Log.file("system", "тишина в системном канале (\(reason)) — пересобираю захват, попытка \(systemSilenceRebuilds)")
-            scheduleSystemRebuild()
-        } else {
-            if notify {
-                Log.file("system", "тишина при активной записи (\(Int(silentFor)) с) — уведомляю")
-            }
+        guard looksBroken else {
+            // Обычная пауза в разговоре — не событие. Первая версия дёргала
+            // человека на каждой тишине дольше пяти секунд, то есть десятки
+            // раз за созвон: уведомление, которое приходит без повода, учат
+            // смахивать не глядя, и тогда оно не сработает в тот раз, когда
+            // действительно нужно.
+            return
         }
-        // Уведомление только на первом сигнале: повторные тики проверяют
-        // пороги, но человека дёргают один раз за эпизод тишины.
-        if notify {
+
+        guard systemSilenceRebuilds < 3 else { return }
+        systemSilenceRebuilds += 1
+        let reason = speakingRecently ? "микрофон слышит" : "тишина \(Int(silentFor)) с"
+        Log.file("system", "тишина в системном канале (\(reason)) — пересобираю захват, попытка \(systemSilenceRebuilds)")
+        scheduleSystemRebuild()
+
+        // Говорим человеку только когда сами не справились: две пересборки
+        // подряд означают, что канал не поднимается и запись идёт без
+        // собеседников — вот это стоит его внимания посреди разговора.
+        if systemSilenceRebuilds >= 2, !notifiedAboutSilence {
+            notifiedAboutSilence = true
             notifier.notifySystemAudioSilent()
         }
     }
