@@ -12,7 +12,10 @@ final class MenuPanel: NSPanel {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency UNUserNotificationCenterDelegate {
-    let controller = RecordingController()
+    /// Ленивое, чтобы проверочный режим (--transcribe) не поднимал его вовсе:
+    /// контроллер в конструкторе запускает детектор звонков, а прогону
+    /// транскрипции ни детектор, ни запись не нужны.
+    lazy var controller = RecordingController()
     private let hotKeyManager = HotKeyManager()
 
     private var sigtermSource: DispatchSourceSignal?
@@ -56,11 +59,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency UNUser
         registerNotificationCategories()
         UNUserNotificationCenter.current().delegate = self
 
+        // Проверочные режимы не поднимают ничего пользовательского: ни иконки
+        // в меню-баре, ни горячей клавиши, ни детектора звонков. Иначе на
+        // время прогона в меню висит второй значок того же приложения, и
+        // владелец видит два экземпляра — что и случилось 17.08, пока шли
+        // проверки транскрипции во время созвона.
+        if CommandLine.arguments.contains("--transcribe") {
+            runTranscribeProbeIfRequested()
+            return
+        }
+
         installSignalHandlers()
         setupStatusItem()
         setupHotKey()
         runSmokeTestIfRequested()
-        runTranscribeProbeIfRequested()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
