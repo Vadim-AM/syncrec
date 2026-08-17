@@ -17,6 +17,9 @@ final class MicCapture: @unchecked Sendable {
         case deviceBindFailed(OSStatus)
         case engineStartFailed(Error)
         case rebuildLimitReached
+        /// The device answered with a zero audio format — typically a
+        /// Bluetooth headset that hasn't finished switching into call mode.
+        case deviceNotReady(String)
 
         var errorDescription: String? {
             switch self {
@@ -24,6 +27,7 @@ final class MicCapture: @unchecked Sendable {
             case .audioUnitUnavailable: return "AudioUnit входного узла недоступен"
             case .deviceBindFailed(let status): return "Не удалось привязать устройство ввода (OSStatus \(status))"
             case .engineStartFailed(let error): return "Не удалось запустить аудио-движок: \(error.localizedDescription)"
+            case .deviceNotReady(let name): return "Микрофон «\(name)» ещё не готов — подожди пару секунд и повтори"
             case .rebuildLimitReached: return "Микрофонный тракт нестабилен (лимит пересозданий исчерпан)"
             }
         }
@@ -153,10 +157,29 @@ final class MicCapture: @unchecked Sendable {
 
     private func attachEngine() throws {
         let device = try resolveDevice()
+        // Which mic was actually chosen, in the shared log: "mic start ok"
+        // followed by no audio says nothing about whether we opened the
+        // built-in mic or a Bluetooth headset, and those fail differently —
+        // the headset just takes seconds to wake up.
+        Log.file("mic", "устройство: \(CoreAudioUtils.deviceName(device.id) ?? "неизвестно")")
         try bindInputDevice(device.id)
 
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
+
+        // A device that isn't ready yet reports a zero format, and
+        // `installTap` answers that with an Objective-C exception — which
+        // Swift cannot catch, so the process is killed outright. Crashed live
+        // 17.08 on a Bluetooth headset already held by the call app: the mic
+        // resolved, binding succeeded, and the tap install aborted the app
+        // mid-call, right after the person pressed record.
+        //
+        // Checked rather than caught on purpose: there is no way to catch it
+        // from Swift, so the only defence is not to ask for the impossible.
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            Log.file("mic", "устройство не готово (формат \(format.sampleRate) Гц, \(format.channelCount) кан.) — старт отменён")
+            throw CaptureError.deviceNotReady(CoreAudioUtils.deviceName(device.id) ?? device.uid)
+        }
 
         input.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buffer, _ in
             self?.handleBuffer(buffer)

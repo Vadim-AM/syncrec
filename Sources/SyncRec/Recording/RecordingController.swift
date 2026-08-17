@@ -136,15 +136,25 @@ final class RecordingController {
 
         // engine.start() returns before the first tap callback fires (one
         // 4096-frame buffer ≈ 85 ms at 48 kHz), so the first buffer can't
-        // have been reported yet — wait briefly instead of failing on it.
-        let deadline = Date().addingTimeInterval(3.0)
+        // have been reported yet — wait instead of failing on it.
+        //
+        // Ten seconds, not three: three is plenty for the built-in mic, and
+        // nowhere near enough for a Bluetooth headset. AirPods have to
+        // renegotiate into call mode before they deliver anything, and when
+        // the call app already holds them that takes seconds. Measured live
+        // 17.08 — three attempts to record a Discord call in a row died here,
+        // each with "mic start ok" followed by silence, while the person was
+        // already talking. Waiting longer costs nothing when the mic is fast;
+        // giving up early costs the recording.
+        let timeout: TimeInterval = 10.0
+        let deadline = Date().addingTimeInterval(timeout)
         while micFirstBufferAt == nil && phase == .starting && Date() < deadline {
             try? await Task.sleep(nanoseconds: 50_000_000)
         }
         guard phase == .starting else { return }
         guard micFirstBufferAt != nil else {
-            Log.file("controller", "mic first buffer NOT confirmed within 3s")
-            lastError = "Микрофон не подтвердил первый буфер за 3 секунды"
+            Log.file("controller", "mic first buffer NOT confirmed within \(Int(timeout))s")
+            lastError = "Микрофон не отдал звук за \(Int(timeout)) секунд — проверь, не занят ли он другим приложением"
             await teardownFailedStart()
             return
         }
