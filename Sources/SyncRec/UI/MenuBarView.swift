@@ -113,10 +113,19 @@ struct MenuBarView: View {
             // после перезапуска приложения разобрать вчерашнюю встречу было
             // нечем: транскрипты на диске лежат, а управления нет.
             if showsPackSection {
-                // Тумблеры прямо над кнопкой, а не в настройках: что нужно от
+                // Заголовок секции — не украшение: тумблеры и переключатель
+                // висели сразу под кнопкой записи, и к чему относятся
+                // «Заметка / HTML / ТЗ», приходилось догадываться.
+                SectionHeader(title: "Разбор встречи")
+
+                // Тумблеры прямо в панели, а не в настройках: что нужно от
                 // конкретной встречи, понятно ровно в момент, когда смотришь
                 // на неё. Ходить за этим в отдельное окно — значит собрать
                 // лишнее и потом удалять.
+                //
+                // Отступ 8 — тот же, что у строк меню ниже: у секции одна
+                // левая граница на все элементы, иначе глаз спотыкается о три
+                // разные вертикали.
                 HStack(spacing: 10) {
                     PackToggle(title: "Заметка", isOn: Binding(
                         get: { controller.settings.packNote },
@@ -130,9 +139,10 @@ struct MenuBarView: View {
                         get: { controller.settings.packSpec },
                         set: { controller.settings.packSpec = $0 }
                     ))
+                    Spacer(minLength: 0)
                 }
-                .padding(.horizontal, 10)
-                .padding(.top, 2)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
 
                 // Где считать — рядом с тем, что считать: выбор между облаком
                 // и локальной моделью делается не раз навсегда, а по встрече.
@@ -142,8 +152,9 @@ struct MenuBarView: View {
                     get: { controller.settings.packBackend },
                     set: { controller.settings.packBackend = $0 }
                 ))
-                .padding(.horizontal, 10)
-                .padding(.top, 6)
+                .padding(.horizontal, 8)
+                .padding(.top, 4)
+                .padding(.bottom, 4)
 
                 if controller.lastTranscriptURL != nil {
                     MenuRow(title: "Собрать пакет", systemImage: "sparkles") {
@@ -165,6 +176,12 @@ struct MenuBarView: View {
                     }
                     .opacity(controller.isBuildingPacks ? 0.4 : 1.0)
                 }
+
+                // Разбор и навигация по приложению — разные вещи: без этой
+                // черты «Разобрать накопившееся» читалось как соседка «Папки
+                // записей».
+                Divider()
+                    .padding(.vertical, 4)
             }
 
             MenuRow(title: "Папка записей", systemImage: "folder") {
@@ -257,17 +274,22 @@ struct MenuBarView: View {
         guard settings.callDetectMode != .off else { return "Автодетект: выключен" }
 
         let schedule = settings.detectWeekdaysOnly ? "буд" : "ежедневно"
-        let range = String(
-            format: "%02d:%02d–%02d:%02d",
-            settings.detectFromMinutes / 60, settings.detectFromMinutes % 60,
-            settings.detectToMinutes / 60, settings.detectToMinutes % 60
-        )
+        // Круглые часы пишем без «:00»: полный формат разрывал строку надвое,
+        // и второй строкой висело обрезанное «18:00».
+        let range = "\(shortTime(settings.detectFromMinutes))–\(shortTime(settings.detectToMinutes))"
         let verb = settings.callDetectMode == .ask ? "спрашивать" : "записывать"
         var line = "Автодетект: \(verb) · \(schedule) \(range)"
         if !settings.isWithinDetectionWindow() {
-            line += " (сейчас вне окна)"
+            line += " (вне окна)"
         }
         return line
+    }
+
+    /// «9» для 09:00, «9:30» для 09:30.
+    private func shortTime(_ minutesOfDay: Int) -> String {
+        let hours = minutesOfDay / 60
+        let minutes = minutesOfDay % 60
+        return minutes == 0 ? "\(hours)" : String(format: "%d:%02d", hours, minutes)
     }
 
     private var recordingContent: some View {
@@ -419,35 +441,61 @@ private struct PulsingDot: View {
     }
 }
 
+/// Заголовок смысловой группы в панели — тем же отступом, что и строки меню,
+/// чтобы у секции была одна левая граница.
+private struct SectionHeader: View {
+    let title: String
+
+    var body: some View {
+        Text(title)
+            .font(.system(size: 10, weight: .semibold))
+            .kerning(0.7)
+            .textCase(.uppercase)
+            .foregroundStyle(.tertiary)
+            .padding(.horizontal, 8)
+            .padding(.top, 4)
+            .padding(.bottom, 3)
+    }
+}
+
 /// Где считать разбор. Сегменты, а не третий чекбокс в ряду тумблеров:
 /// «облако/локально» — это выбор одного из двух, а не ещё одна включаемая
 /// часть пакета, и путать эти два вида выбора одинаковым видом нельзя.
+///
+/// Два решения по виду, оба из первой версии, которая смотрелась чужеродно:
+/// сегменты делят ширину поровну (иначе дорожка заканчивалась пустым серым
+/// хвостом), а выбранный подсвечен мягкой заливкой акцента, а не сплошной —
+/// сплошная спорила по весу с «Начать запись» и перетягивала взгляд на себя.
 private struct BackendPicker: View {
     @Binding var backend: PackBackend
 
     var body: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: 3) {
             ForEach(PackBackend.allCases, id: \.self) { option in
-                let isSelected = backend == option
-                Text(option.title)
-                    .font(.system(size: 11.5, weight: isSelected ? .semibold : .regular))
-                    .foregroundStyle(isSelected ? Color.white : Color.secondary)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 3)
-                    .background(
-                        RoundedRectangle(cornerRadius: 5)
-                            .fill(isSelected ? Color.accentColor : Color.clear)
-                    )
-                    .contentShape(Rectangle())
-                    .onTapGesture { backend = option }
+                segment(option)
             }
-            Spacer(minLength: 0)
         }
-        .padding(2)
+        .padding(2.5)
         .background(
-            RoundedRectangle(cornerRadius: 7)
-                .fill(Color.secondary.opacity(0.12))
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.secondary.opacity(0.14))
         )
+    }
+
+    private func segment(_ option: PackBackend) -> some View {
+        let isSelected = backend == option
+        return Text(option.title)
+            .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+            .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 2.5)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(isSelected ? Color.accentColor.opacity(0.22) : Color.clear)
+            )
+            .contentShape(Rectangle())
+            .onTapGesture { backend = option }
+            .animation(.easeOut(duration: 0.12), value: isSelected)
     }
 }
 
@@ -461,8 +509,14 @@ private struct PackToggle: View {
         Button {
             isOn.toggle()
         } label: {
-            HStack(spacing: 4) {
+            HStack(spacing: 8) {
+                // Ширина и отступ — те же 16 и 8, что у иконок строк меню:
+                // подписи тумблеров встают в одну левую колонку с «Папкой
+                // записей» и «Настройками». Фиксированная ширина заодно
+                // держит подпись на месте: заполненный квадрат чуть шире
+                // пустого, и без неё текст ездил на каждое нажатие.
                 Image(systemName: isOn ? "checkmark.square.fill" : "square")
+                    .frame(width: 16)
                     .foregroundStyle(isOn ? Color.accentColor : Color.secondary)
                 Text(title)
                     .foregroundStyle(isOn ? Color.primary : Color.secondary)
