@@ -20,6 +20,7 @@ final class SettingsStore {
         static let micDeviceUID = "micDeviceUID"
         static let callDetectMode = "callDetectMode"
         static let detectWeekdaysOnly = "detectWeekdaysOnly"
+        static let detectSnoozeUntil = "detectSnoozeUntil"
         static let detectFromMinutes = "detectFromMinutes"
         static let detectToMinutes = "detectToMinutes"
         static let hotkeyEnabled = "hotkeyEnabled"
@@ -56,6 +57,20 @@ final class SettingsStore {
     /// Режим автодетекта звонков (Настройки → «Автодетект звонков»).
     var callDetectMode: CallDetectMode {
         didSet { defaults.set(callDetectMode.rawValue, forKey: Keys.callDetectMode) }
+    }
+
+    /// До какого момента детект молчит — выставляется кнопкой «Не спрашивать
+    /// 2 часа» на самом уведомлении. Не выключает детект: человек, которого
+    /// спросили не вовремя, хочет тишины на этот кусок дня, а не отказа от
+    /// функции. nil или прошедшая дата означают «спрашивать как обычно».
+    var detectSnoozeUntil: Date? {
+        didSet { defaults.set(detectSnoozeUntil, forKey: Keys.detectSnoozeUntil) }
+    }
+
+    /// Молчит ли детект прямо сейчас.
+    var isDetectSnoozed: Bool {
+        guard let until = detectSnoozeUntil else { return false }
+        return until > Date()
     }
 
     /// Если true, детект игнорирует звонки в выходные (Calendar.weekday 1/7).
@@ -120,6 +135,8 @@ final class SettingsStore {
         // explicit presence check is required to apply the true/540/1080
         // defaults only on a fresh install, not overwrite them with the
         // Swift-side zero values every launch.
+        detectSnoozeUntil = defaults.object(forKey: Keys.detectSnoozeUntil) as? Date
+
         if defaults.object(forKey: Keys.detectWeekdaysOnly) != nil {
             detectWeekdaysOnly = defaults.bool(forKey: Keys.detectWeekdaysOnly)
         } else {

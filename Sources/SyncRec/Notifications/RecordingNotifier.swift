@@ -9,6 +9,11 @@ final class RecordingNotifier: @unchecked Sendable {
     static let showInFinderActionIdentifier = "SHOW_IN_FINDER"
     static let callCategoryIdentifier = "SYNCREC_CALL"
     static let startRecordingActionIdentifier = "START_RECORDING"
+    /// «Не сейчас» на уведомлении о звонке: детект живёт дальше, но молчит
+    /// заданное время. Отдельное действие, а не выключение детекта совсем —
+    /// человек, которого спрашивают не вовремя, обычно не хочет отказаться от
+    /// функции навсегда, он хочет тишины на этот кусок дня.
+    static let snoozeDetectActionIdentifier = "SNOOZE_DETECT"
     static let packReadyCategoryIdentifier = "SYNCREC_PACK_READY"
     static let openNoteActionIdentifier = "OPEN_NOTE"
     static let openHtmlActionIdentifier = "OPEN_HTML"
@@ -78,8 +83,6 @@ final class RecordingNotifier: @unchecked Sendable {
         deliver(content: content, fallbackBody: body, fallbackURL: nil)
     }
 
-    /// Fires once, the first time `Transcriber` actually has to download the
-    /// recognition weights (never on later launches, once they're on disk).
     /// The system channel has gone digitally silent mid-recording.
     ///
     /// Deliberately a notification and not just the menu-bar hint that existed
@@ -99,6 +102,8 @@ final class RecordingNotifier: @unchecked Sendable {
         deliver(content: content, fallbackBody: body, fallbackURL: nil)
     }
 
+    /// Fires once, the first time `Transcriber` actually has to download the
+    /// recognition weights (never on later launches, once they're on disk).
     func notifyModelReady() {
         let body = "Модель распознавания речи загружена, транскрипция продолжается"
 

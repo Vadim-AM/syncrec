@@ -281,9 +281,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency UNUser
             title: "Записать",
             options: []
         )
+        let snoozeDetect = UNNotificationAction(
+            identifier: RecordingNotifier.snoozeDetectActionIdentifier,
+            title: "Не спрашивать 2 часа",
+            options: []
+        )
         let callCategory = UNNotificationCategory(
             identifier: RecordingNotifier.callCategoryIdentifier,
-            actions: [startRecording],
+            actions: [startRecording, snoozeDetect],
             intentIdentifiers: [],
             options: []
         )
@@ -329,7 +334,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency UNUser
         let isOpenNoteAction = response.actionIdentifier == RecordingNotifier.openNoteActionIdentifier
         let isOpenHtmlAction = response.actionIdentifier == RecordingNotifier.openHtmlActionIdentifier
 
-        if isStartRecordingAction || (isCallCategory && isDefaultTap) {
+        if response.actionIdentifier == RecordingNotifier.snoozeDetectActionIdentifier {
+            Task { @MainActor in
+                let until = Date().addingTimeInterval(2 * 60 * 60)
+                controller.settings.detectSnoozeUntil = until
+                Log.file("calldetect", "детект отложен до \(until)")
+            }
+        } else if isStartRecordingAction || (isCallCategory && isDefaultTap) {
             Task { @MainActor in
                 await controller.startRecording(startedByDetector: true)
             }

@@ -619,6 +619,14 @@ final class RecordingController {
 
     private func handleCallStarted(appName: String?) async {
         guard settings.callDetectMode != .off else { return }
+        // Отложено кнопкой на самом уведомлении — молчим, но детект живёт:
+        // счётчик звонка ниже всё равно взводится, чтобы после окончания
+        // паузы не посыпались вопросы про звонки, которые уже идут.
+        guard !settings.isDetectSnoozed else {
+            Log.file("controller", "звонок замечен, но детект отложен до \(settings.detectSnoozeUntil.map(String.init(describing:)) ?? "?")")
+            handledCurrentCall = true
+            return
+        }
         guard settings.isWithinDetectionWindow() else { return }
         guard phase == .idle else { return }
         guard !handledCurrentCall else { return }
