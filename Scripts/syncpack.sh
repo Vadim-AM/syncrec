@@ -25,6 +25,19 @@ TEMPLATE="$SCRIPT_DIR/syncpack-prompt.md"
 VAULT="${SYNCPACK_VAULT:-$HOME/Documents/Vault}"
 DESKTOP="${SYNCPACK_DESKTOP:-$HOME/Desktop}"
 
+# Где считать: облако (подписка Claude) или локальная модель через Ollama.
+# Переключается переменной SYNCPACK_BACKEND — приложение выставляет её по
+# выбору человека. Локальный путь использует тот же claude CLI, просто
+# направленный на локальный сервер: так промпт, инструменты и разбор ответа
+# остаются одни и те же, и расходятся только адрес и модель.
+#
+# ⛔ Модель qwen3.8 ходит через шим на 11436, а не напрямую в Ollama:
+# её рендерер в Ollama ≤0.32.13 отвергает system-сообщения не в начале, а
+# Claude Code шлёт их именно так (ollama/ollama#17754, фикс в 0.32.14-rc0).
+SYNCPACK_BACKEND="${SYNCPACK_BACKEND:-cloud}"
+SYNCPACK_LOCAL_MODEL="${SYNCPACK_LOCAL_MODEL:-qwen3.8:27b-mtp-q8_0}"
+SYNCPACK_LOCAL_URL="${SYNCPACK_LOCAL_URL:-http://localhost:11436}"
+
 CLAUDE_BIN="$(command -v claude || true)"
 [ -n "$CLAUDE_BIN" ] || CLAUDE_BIN="/opt/homebrew/bin/claude"
 [ -x "$CLAUDE_BIN" ] || { echo "error: claude CLI not found" >&2; exit 1; }
@@ -65,14 +78,29 @@ fi
 
 echo "==> syncpack: date=$DATE audio=$BASENAME duration=${DURATION_MIN}min vault=$VAULT" >&2
 
+if [ "$SYNCPACK_BACKEND" = "local" ]; then
+    # Шим поднимаем лениво — как это делает обёртка claude-local-27b.
+    if ! curl -s -m 1 -o /dev/null "$SYNCPACK_LOCAL_URL/api/version" 2>/dev/null; then
+        nohup "$HOME/.local/bin/ollama-sysfix-proxy" >/tmp/syncpack-proxy.log 2>&1 &
+        sleep 1
+    fi
+    export ANTHROPIC_BASE_URL="$SYNCPACK_LOCAL_URL"
+    export ANTHROPIC_AUTH_TOKEN="ollama"
+    # Локальный prefill длинного транскрипта — это минуты до первого байта.
+    export API_TIMEOUT_MS=1800000
+    MODEL_ARGS=(--model "$SYNCPACK_LOCAL_MODEL")
+    echo "==> syncpack: локально на $SYNCPACK_LOCAL_MODEL" >&2
+else
+    MODEL_ARGS=(--model claude-opus-5 --max-budget-usd 2)
+fi
+
 OUTPUT="$("$CLAUDE_BIN" -p "$PROMPT" \
     --add-dir "$(dirname "$TRANSCRIPT")" \
     --add-dir "$VAULT" \
     --add-dir "$DESKTOP" \
     --permission-mode acceptEdits \
     --allowedTools "Read,Glob,Grep,Write,Edit" \
-    --model claude-opus-5 \
-    --max-budget-usd 2 \
+    "${MODEL_ARGS[@]}" \
     --output-format text)"
 
 # Контракт: где-то в выводе обязаны быть обе строки; грепаем по всему stdout,
