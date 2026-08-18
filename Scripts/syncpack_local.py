@@ -55,6 +55,11 @@ REQUEST_TIMEOUT_SECONDS = 900
 # десять-пятнадцать минут сжимать нечего, и разбор получается подробным.
 # Цена — несколько запросов вместо одного, то есть примерно вдвое дольше.
 LONG_TRANSCRIPT_CHARS = 4500
+# ...или дольше двенадцати минут, даже если символов меньше. Порог по одному
+# объёму текста промахивается: в этих записях плотность речи около сорока слов
+# в минуту, и семнадцатиминутная встреча 18.08 дала 4162 символа - на 338
+# меньше порога, так что разбиралась одним проходом и дала семь пунктов.
+LONG_MEETING_MINUTES = 12
 # Кусок примерно на десять минут разговора. Дробить мельче, чем «разговор,
 # который целиком держишь в голове», смысла нет, а крупнее — модель снова
 # начинает сжимать: на 4200 символах сорокаминутная встреча дала 17 пунктов,
@@ -452,15 +457,14 @@ def build_schema(artifacts: set[str]) -> dict:
 
 
 def output_budget(transcript_chars: int) -> int:
-    """Сколько токенов резервировать под ответ.
+    """Сколько токенов резервировать под ответ — всегда потолок.
 
-    Пропорционально материалу, а не потолком по максимуму: разбор десятка
-    пунктов с цитатами занимает около двух тысяч токенов, и закладывать шесть
-    на каждую пятиминутную встречу значит поднимать окно ступенью выше и
-    держать вдвое больший KV-кэш ни за чем.
+    Раньше считалось пропорционально материалу, ради ступени окна пониже и
+    вдвое меньшего KV-кэша. Экономия копеечная, а риск прямой: короткому
+    транскрипту доставалось меньше места под ответ, чем нужно подробному
+    разбору. Память на этой машине не дефицит - место под ответ дороже.
     """
-    estimated = int(transcript_chars / CHARS_PER_TOKEN * 0.55) + 900
-    return max(2048, min(MAX_OUTPUT_TOKENS, estimated))
+    return MAX_OUTPUT_TOKENS
 
 
 def pick_context_window(prompt_chars: int, output_tokens: int = MAX_OUTPUT_TOKENS) -> int:
@@ -976,7 +980,12 @@ def main() -> int:
     schema = build_schema(artifacts)
     started_all = time.monotonic()
 
-    if len(transcript) <= LONG_TRANSCRIPT_CHARS:
+    try:
+        meeting_minutes = int(args.duration)
+    except ValueError:
+        meeting_minutes = 0
+
+    if len(transcript) <= LONG_TRANSCRIPT_CHARS and meeting_minutes <= LONG_MEETING_MINUTES:
         budget = output_budget(len(transcript))
         num_ctx = pick_context_window(len(SYSTEM_PROMPT) + len(user_prompt), budget)
         print(
