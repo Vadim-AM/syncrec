@@ -594,15 +594,14 @@ def spec_markdown(block: dict) -> str:
 def find_ollama_binary() -> str | None:
     """Первый существующий бинарь из списка предпочтений.
 
-    Порядок не случайный: на этой машине стоят две Ollama - ручная 0.32.13 в
-    ~/.local/bin и brew-версия 0.32.11 в /opt/homebrew/bin. В терминале PATH
-    начинается с ~/.local/bin и попадает в нужную, а у запущенного из бандла
-    приложения PATH свой - и «просто ollama» подняло бы старую. Модель с
-    mtp-спекулятивным декодированием на ней не работает.
+    Список, а не «просто ollama» из PATH: у запущенного из бандла приложения
+    PATH свой, короткий, и полагаться на него нельзя. Порядок - от самой
+    вероятной установки к запасным; ~/.local/bin остался в списке на случай
+    ручной сборки, хотя 18.08.2026 такая была снесена в пользу brew.
     """
     candidates = [
-        str(pathlib.Path.home() / ".local/bin/ollama"),
         "/opt/homebrew/bin/ollama",
+        str(pathlib.Path.home() / ".local/bin/ollama"),
         "/usr/local/bin/ollama",
     ]
     for path in candidates:
