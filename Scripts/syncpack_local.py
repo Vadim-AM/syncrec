@@ -55,6 +55,49 @@ REQUEST_TIMEOUT_SECONDS = 900
 # Промпт и схема
 # --------------------------------------------------------------------------
 
+FREE_SYSTEM_PROMPT = """\
+Ты разбираешь транскрипт рабочей встречи и пишешь по нему рабочую заметку.
+
+Правила:
+1. Не выдумывай. Каждое решение, задача, участник, цифра - только из
+   транскрипта. Прозвучало неуверенно или обрывочно - это открытый пункт,
+   а не решение.
+2. Условия («если», «пока», «до тех пор») переноси в ту же сторону, в какую
+   они сказаны, и вместе с обеими ветками: «если X - то A, если нет - то B».
+3. Имя исполнителя ставь, только если человеку поручили вслух или он сам
+   взял задачу. Упомянут в разговоре - это НЕ значит, что он исполнитель.
+   Говорящий от первого лица по имени обычно не назван - так и пиши.
+4. Термины и прозвища, которые прозвучали («смежники», «шальная
+   оптимизация»), сохраняй как есть. Не заменяй их обобщениями вроде
+   «внешние стороны» - в них теряется смысл.
+5. Транскрипт распознан автоматически (whisper) и содержит ошибки. Словарь:
+   словарь рабочих сокращений задаётся вне репозитория,
+   MCP - в транскрипте бывает «эмсипи»,
+   прот/прод - продакшн-стенд.
+   Слово, абсурдное в рабочем контексте, - ошибка распознавания, а не
+   цитата: «расистический вход» это российский вход, «в кубани» - в кубере.
+   Незнакомое сокращение оставляй как есть, расшифровку не выдумывай.
+6. Язык - русский. Пунктуация: обычный дефис « - » вместо длинного тире.
+"""
+
+FREE_USER_TEMPLATE = """\
+Встреча {date}, длительность ~{duration} мин.
+
+{volume_hint}
+
+Напиши разбор в markdown, ровно четырьмя блоками:
+
+**О встрече** - абзац: зачем собирались, в чём был вопрос, чем кончилось.
+**Решения** - список того, о чём договорились. Каждый пункт: суть в 1-3
+предложениях, с условиями и оговорками, если они звучали.
+**Задачи** - список: кому что делать. Не назван исполнитель - так и пиши.
+**Открытые пункты** - то, что ждёт ответа и мешает двигаться.{spec_hint}
+
+=== ТРАНСКРИПТ ===
+
+{transcript}
+"""
+
 SYSTEM_PROMPT = """\
 Ты разбираешь транскрипт рабочей встречи и возвращаешь СТРОГО JSON по схеме.
 
@@ -158,6 +201,38 @@ def volume_hint(duration_minutes: str) -> str:
     )
 
 
+def structure_note(url: str, model: str, note: str, schema: dict) -> dict:
+    """Раскладывает готовый разбор по полям схемы.
+
+    Второй этап нужен потому, что первый обязан быть свободным. Ответ под
+    JSON-схемой генерируется внутри грамматики, распределение сужается, и
+    модель перестаёт разворачивать мысль: условие «если против - то 10.1»
+    ужимается до половины, прозвучавшие термины заменяются обобщениями,
+    оговорки исчезают. Сравнение на одной встрече 18.08 показало это в лоб.
+    Здесь же схема безобидна: на вход идёт не транскрипт, а короткий готовый
+    текст, и работа сводится к раскладыванию по полям.
+    """
+    prompt = (
+        "Вот готовый разбор встречи. Разложи его по полям JSON, ничего не "
+        "добавляя от себя и ничего не сокращая: формулировки переноси "
+        "целиком, вместе с условиями и оговорками.\n\n"
+        "topic - тема встречи 2-5 слов; participants - имена из текста; "
+        "context - содержимое блока «О встрече»; decisions - решения "
+        "(title: ключевой термин 3-6 слов, detail: формулировка как есть); "
+        "tasks - задачи (assignee: имя или «не назван», what: формулировка "
+        "как есть); open_questions - открытые пункты.\n\n"
+        + note
+    )
+    result, elapsed, _ = call_ollama(
+        url, model,
+        "Ты раскладываешь готовый текст по полям JSON. Ничего не выдумываешь "
+        "и ничего не сокращаешь. Отвечаешь СТРОГО JSON.",
+        prompt, schema, pick_context_window(len(prompt), MAX_OUTPUT_TOKENS),
+    )
+    print(f"==> syncpack: разложено по полям за {elapsed:.1f} с", file=sys.stderr)
+    return result
+
+
 def build_schema(artifacts: set[str]) -> dict:
     """JSON Schema под запрошенные части пакета.
 
@@ -182,9 +257,8 @@ def build_schema(artifacts: set[str]) -> dict:
                     "properties": {
                         "title": {"type": "string"},
                         "detail": {"type": "string"},
-                        "evidence": {"type": "string"},
                     },
-                    "required": ["title", "detail", "evidence"],
+                    "required": ["title", "detail"],
                 },
             },
             "tasks": {
@@ -194,9 +268,8 @@ def build_schema(artifacts: set[str]) -> dict:
                     "properties": {
                         "assignee": {"type": "string"},
                         "what": {"type": "string"},
-                        "evidence": {"type": "string"},
                     },
-                    "required": ["assignee", "what", "evidence"],
+                    "required": ["assignee", "what"],
                 },
             },
             "open_questions": string_list,
@@ -245,6 +318,39 @@ def pick_context_window(prompt_chars: int, output_tokens: int = MAX_OUTPUT_TOKEN
 # --------------------------------------------------------------------------
 # Ollama
 # --------------------------------------------------------------------------
+
+
+def call_ollama_text(
+    url: str, model: str, system: str, user: str, num_ctx: int,
+    num_predict: int = MAX_OUTPUT_TOKENS,
+) -> tuple[str, float, float]:
+    """Запрос без схемы — ответ свободным текстом."""
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+        "think": False,
+        "stream": False,
+        "options": {"num_ctx": num_ctx, "num_predict": num_predict, "temperature": 0.3},
+    }
+    request = urllib.request.Request(
+        f"{url.rstrip('/')}/api/chat",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    started = time.monotonic()
+    try:
+        with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
+            body = json.loads(response.read().decode("utf-8"))
+    except urllib.error.URLError as error:
+        raise SystemExit(f"error: Ollama недоступна на {url}: {error}") from error
+    elapsed = time.monotonic() - started
+    content = body.get("message", {}).get("content", "")
+    if not content.strip():
+        raise SystemExit("error: модель вернула пустой ответ")
+    return content, elapsed, body.get("load_duration", 0) / 1e9
 
 
 def call_ollama(
@@ -335,45 +441,6 @@ def normalize_for_match(text: str) -> str:
     разойтись с оригиналом безобидно."""
     lowered = text.lower().replace("ё", "е")
     return re.sub(r"[^а-яa-z0-9]+", " ", lowered).strip()
-
-
-def evidence_is_grounded(evidence: str, transcript_normalized: str) -> bool:
-    """Есть ли цитата в транскрипте.
-
-    Точное вхождение — основной случай. Если не совпало, проверяем окно из
-    первых пяти слов: модель часто дописывает к дословному началу свой хвост,
-    и считать такой пункт выдуманным было бы неправдой. Пять слов подряд —
-    уже не совпадение случайно.
-    """
-    normalized = normalize_for_match(evidence)
-    if len(normalized) < 8:
-        return False
-    if normalized in transcript_normalized:
-        return True
-    words = normalized.split()
-    if len(words) >= 5:
-        return " ".join(words[:5]) in transcript_normalized
-    return False
-
-
-def check_evidence(data: dict, transcript: str) -> tuple[int, int, list[str]]:
-    """(подтверждено, всего, список неподтверждённых) по решениям и задачам."""
-    transcript_normalized = normalize_for_match(transcript)
-    grounded = 0
-    total = 0
-    unsupported: list[str] = []
-
-    for kind, key in (("решение", "decisions"), ("задача", "tasks")):
-        for item in data.get(key) or []:
-            total += 1
-            evidence = item.get("evidence", "")
-            if evidence_is_grounded(evidence, transcript_normalized):
-                grounded += 1
-            else:
-                label = item.get("title") or item.get("what") or "?"
-                unsupported.append(f"{kind}: {label[:60]}")
-
-    return grounded, total, unsupported
 
 
 def unique_path(path: pathlib.Path) -> pathlib.Path:
@@ -746,29 +813,28 @@ def main() -> int:
     schema = build_schema(artifacts)
 
     budget = output_budget(len(transcript))
-    num_ctx = pick_context_window(len(SYSTEM_PROMPT) + len(user_prompt), budget)
+    num_ctx = pick_context_window(len(FREE_SYSTEM_PROMPT) + len(user_prompt), budget)
     print(
         f"==> syncpack: локально на {args.model}, окно {num_ctx} токенов "
         f"({len(transcript)} символов транскрипта)",
         file=sys.stderr,
     )
-    data, elapsed, load_seconds = call_ollama(
-        args.url, args.model, SYSTEM_PROMPT, user_prompt, schema, num_ctx, budget
+    # Первый этап — свободный текст, без всякой схемы: под грамматикой JSON
+    # модель отвечает заметно суше.
+    note_text, elapsed, load_seconds = call_ollama_text(
+        args.url, args.model, FREE_SYSTEM_PROMPT, user_prompt, num_ctx, budget
     )
     print(
         f"==> syncpack: разбор готов за {elapsed:.1f} с (загрузка модели {load_seconds:.1f} с), "
-        f"решений {len(data.get('decisions') or [])}, задач {len(data.get('tasks') or [])}",
+        f"{len(note_text)} символов",
         file=sys.stderr,
     )
-
-    # Проверка опор — диагностика, а не вето: цитата может быть верной по сути,
-    # но пересказанной, и молча выбрасывать за это настоящее решение хуже, чем
-    # показать цифру человеку.
-    grounded, total, unsupported = check_evidence(data, transcript)
-    if total:
-        print(f"==> syncpack: цитатами подтверждено {grounded} из {total}", file=sys.stderr)
-        for item in unsupported:
-            print(f"    без опоры — {item}", file=sys.stderr)
+    data = structure_note(args.url, args.model, note_text, schema)
+    print(
+        f"==> syncpack: решений {len(data.get('decisions') or [])}, "
+        f"задач {len(data.get('tasks') or [])}",
+        file=sys.stderr,
+    )
 
     vault = pathlib.Path(args.vault)
     desktop = pathlib.Path(args.desktop)
