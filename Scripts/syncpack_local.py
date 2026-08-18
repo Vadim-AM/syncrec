@@ -28,6 +28,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -590,6 +591,26 @@ def spec_markdown(block: dict) -> str:
 # --------------------------------------------------------------------------
 
 
+def find_ollama_binary() -> str | None:
+    """Первый существующий бинарь из списка предпочтений.
+
+    Порядок не случайный: на этой машине стоят две Ollama - ручная 0.32.13 в
+    ~/.local/bin и brew-версия 0.32.11 в /opt/homebrew/bin. В терминале PATH
+    начинается с ~/.local/bin и попадает в нужную, а у запущенного из бандла
+    приложения PATH свой - и «просто ollama» подняло бы старую. Модель с
+    mtp-спекулятивным декодированием на ней не работает.
+    """
+    candidates = [
+        str(pathlib.Path.home() / ".local/bin/ollama"),
+        "/opt/homebrew/bin/ollama",
+        "/usr/local/bin/ollama",
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            return path
+    return shutil.which("ollama")
+
+
 def ensure_ollama(url: str) -> None:
     """Поднимает `ollama serve`, если он ещё не запущен."""
     try:
@@ -601,9 +622,13 @@ def ensure_ollama(url: str) -> None:
     if "localhost" not in url and "127.0.0.1" not in url:
         raise SystemExit(f"error: Ollama недоступна на {url}")
 
-    print("==> syncpack: поднимаю ollama serve", file=sys.stderr)
+    binary = find_ollama_binary()
+    if binary is None:
+        raise SystemExit("error: бинарь ollama не найден")
+
+    print(f"==> syncpack: поднимаю {binary}", file=sys.stderr)
     subprocess.Popen(
-        ["/usr/local/bin/ollama", "serve"] if os.path.exists("/usr/local/bin/ollama") else ["ollama", "serve"],
+        [binary, "serve"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
