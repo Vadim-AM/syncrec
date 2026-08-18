@@ -49,25 +49,6 @@ CHARS_PER_TOKEN = 2.5
 
 REQUEST_TIMEOUT_SECONDS = 900
 
-# Разбор идёт по частям ВСЕГДА, независимо от длительности встречи: пороги
-# по объёму текста и по минутам сняты 18.08 - семнадцатиминутная встреча
-# промахнулась мимо порога на 338 символов и разобралась вдвое беднее, а
-# угадывать «этой хватит одного прохода» не за чем. Минута лишнего счёта
-# дешевле потерянной договорённости.
-#
-# Прежнее обоснование: Один проход по сорокаминутному
-# транскрипту физически влезает в окно, но модель на нём резюмирует: 18.08
-# сорок три минуты дали столько же пунктов, сколько одиннадцать. На куске в
-# десять-пятнадцать минут сжимать нечего, и разбор получается подробным.
-# Цена — несколько запросов вместо одного, то есть примерно вдвое дольше.
-# Кусок примерно на десять минут разговора. Дробить мельче, чем «разговор,
-# который целиком держишь в голове», смысла нет, а крупнее — модель снова
-# начинает сжимать: на 4200 символах сорокаминутная встреча дала 17 пунктов,
-# на 2600 — заметно больше.
-CHUNK_TARGET_CHARS = 2600
-# Перекрытие, чтобы договорённость, попавшая на стык, не потерялась целиком:
-# в конце куска она уже прозвучала, в начале следующего — ещё звучит.
-CHUNK_OVERLAP_CHARS = 500
 
 
 # --------------------------------------------------------------------------
@@ -162,234 +143,19 @@ def volume_hint(duration_minutes: str) -> str:
             "и выпиши ВСЁ, о чём договорились."
         )
 
-    expected = max(3, round(minutes / 4))
+    # Делитель 3, а не 4, и «не меньше» вместо «порядка»: планка работает как
+    # потолок, до которого модель добирает и останавливается. При «порядка 3»
+    # одиннадцатиминутная встреча и выдавала ровно три решения, хотя в ней их
+    # вдвое больше.
+    expected = max(4, round(minutes / 3))
     return (
-        f"Это примерно {minutes} мин разговора - за такое время обычно набирается "
-        f"порядка {expected} решений и задач суммарно. Пройди транскрипт целиком, от "
+        f"Это примерно {minutes} мин разговора - за такое время набирается НЕ МЕНЬШЕ "
+        f"{expected} решений и задач суммарно, обычно больше. Пройди транскрипт целиком, от "
         "первой реплики до последней, и выпиши ВСЁ, о чём договорились: мелкие "
         "договорённости («это скипаем», «спросим у такого-то», «ждём тег») - такие же "
         "решения, как крупные. Насчитал заметно меньше - вернись и перечитай вторую "
         "половину, там обычно и теряется."
     )
-
-
-def split_transcript(text: str) -> list[str]:
-    """Режет транскрипт на куски по границам предложений, с перекрытием.
-
-    По предложениям, а не по символам: реплика, разорванная посередине, теряет
-    и смысл, и возможность процитировать её дословно.
-    """
-    sentences = re.split(r"(?<=[.!?…])\s+", text)
-    chunks: list[str] = []
-    current: list[str] = []
-    current_len = 0
-
-    for sentence in sentences:
-        current.append(sentence)
-        current_len += len(sentence) + 1
-        if current_len >= CHUNK_TARGET_CHARS:
-            chunks.append(" ".join(current))
-            # Хвост предыдущего куска уходит в начало следующего.
-            tail: list[str] = []
-            tail_len = 0
-            for previous in reversed(current):
-                if tail_len >= CHUNK_OVERLAP_CHARS:
-                    break
-                tail.insert(0, previous)
-                tail_len += len(previous) + 1
-            current = tail
-            current_len = tail_len
-
-    remainder = " ".join(current).strip()
-    if remainder:
-        # Огрызок короче перекрытия — это и есть хвост предыдущего куска,
-        # отдельным запросом он ничего нового не даст.
-        if chunks and len(remainder) <= CHUNK_OVERLAP_CHARS + 50:
-            chunks[-1] = chunks[-1] + " " + remainder
-        else:
-            chunks.append(remainder)
-
-    return chunks or [text]
-
-
-# Служебные слова, одинаковые у любой пары формулировок: оставлять их в
-# сравнении значит завышать сходство всего со всем.
-STOP_WORDS = {
-    "и", "в", "на", "по", "для", "с", "со", "из", "к", "у", "о", "об", "от",
-    "что", "как", "это", "не", "но", "а", "же", "то", "так", "уже", "ещё",
-    "его", "их", "их", "все", "всё", "быть", "был", "было", "нужно", "надо",
-}
-
-
-def stems(text: str) -> set[str]:
-    """Значимые слова, обрезанные до корня.
-
-    Обрезка до пяти букв — грубый стемминг, но русские окончания он снимает:
-    «запрос» и «запросе» становятся одним словом, а «исправить» и
-    «оптимизировать» остаются разными. Без него дубль из соседних кусков —
-    «разобрать и оптимизировать параметр find» против «разобрать и исправить
-    параметр find в запросе» — проезжал как два пункта.
-    """
-    words = normalize_for_match(text).split()
-    return {word[:5] for word in words if len(word) > 3 and word not in STOP_WORDS}
-
-
-def similar(first: str, second: str) -> bool:
-    """Похожи ли две формулировки настолько, чтобы считать их одним пунктом."""
-    a = stems(first)
-    b = stems(second)
-    if not a or not b:
-        return False
-    overlap = len(a & b) / len(a | b)
-    return overlap >= 0.5
-
-
-def merge_parts(parts: list[dict], want_spec: bool) -> dict:
-    """Склеивает разборы кусков, выбрасывая повторы со стыков."""
-    merged: dict = {
-        "topic": "",
-        "participants": [],
-        "context": "",
-        "decisions": [],
-        "tasks": [],
-        "open_questions": [],
-    }
-    if want_spec:
-        merged["spec_blocks"] = []
-
-    for part in parts:
-        for name in part.get("participants") or []:
-            # Соседние куски дают одно имя в разных падежах («Петь» и «Петя»),
-            # и точное сравнение пропускает такую пару в список как двух
-            # человек. Сверяем по началу слова, оставляя вариант подлиннее.
-            cleaned = name.strip()
-            if not cleaned:
-                continue
-            existing = next(
-                (
-                    seen
-                    for seen in merged["participants"]
-                    if seen.lower().startswith(cleaned.lower())
-                    or cleaned.lower().startswith(seen.lower())
-                ),
-                None,
-            )
-            if existing is None:
-                merged["participants"].append(cleaned)
-            elif len(cleaned) > len(existing):
-                merged["participants"][merged["participants"].index(existing)] = cleaned
-
-        for item in part.get("decisions") or []:
-            if not any(similar(item["title"], seen["title"]) for seen in merged["decisions"]):
-                merged["decisions"].append(item)
-
-        for item in part.get("tasks") or []:
-            if not any(similar(item["what"], seen["what"]) for seen in merged["tasks"]):
-                merged["tasks"].append(item)
-
-        for question in part.get("open_questions") or []:
-            if not any(similar(question, seen) for seen in merged["open_questions"]):
-                merged["open_questions"].append(question)
-
-        if want_spec:
-            for block in part.get("spec_blocks") or []:
-                if not any(similar(block["title"], seen["title"]) for seen in merged["spec_blocks"]):
-                    merged["spec_blocks"].append(block)
-
-    return merged
-
-
-def collect_missed(
-    url: str,
-    model: str,
-    transcript: str,
-    duration: str,
-    found: dict,
-    schema: dict,
-) -> dict:
-    """Проход по всему транскрипту в поисках того, что не попало в разбор.
-
-    Разбор по частям видит текст кусками и теряет то, что раскрывается на
-    расстоянии: договорённость, названную в начале и подтверждённую в конце.
-    Здесь модель впервые видит запись целиком - и уже со списком найденного,
-    так что её работа сводится к вопросу «чего тут не хватает», а это ей
-    даётся заметно лучше, чем «выпиши всё» по длинному тексту.
-    """
-    known = [f"- {item['title']}" for item in found.get("decisions") or []]
-    known += [f"- {item['what']}" for item in found.get("tasks") or []]
-    if not known:
-        return {}
-
-    prompt = (
-        f"Встреча ~{duration} мин. По ней уже выписаны такие решения и задачи:\n\n"
-        + "\n".join(known)
-        + "\n\nПрочитай транскрипт целиком и найди то, что в этот список НЕ попало: "
-        "договорённости, поручения и открытые вопросы, которых выше нет. Повторять "
-        "уже перечисленное не нужно - если всё существенное на месте, верни пустые "
-        "списки. Правила и формат прежние, у каждого пункта - дословная цитата.\n\n"
-        "=== ТРАНСКРИПТ ===\n\n" + transcript
-    )
-    budget = output_budget(len(transcript))
-    try:
-        extra, elapsed, _ = call_ollama(
-            url, model, SYSTEM_PROMPT, prompt, schema,
-            pick_context_window(len(SYSTEM_PROMPT) + len(prompt), budget), budget,
-        )
-    except SystemExit:
-        # Добор - надстройка над готовым разбором: сорвался, значит просто
-        # отдаём то, что собрали по частям.
-        return {}
-
-    added = len(extra.get("decisions") or []) + len(extra.get("tasks") or [])
-    print(f"    добор по всей записи: {elapsed:.1f} с, нашлось ещё {added}", file=sys.stderr)
-    return extra
-
-
-def duration_of_chunk(total_duration: str, chunk_chars: int, total_chars: int) -> str:
-    """Сколько примерно минут в куске — пропорционально его доле в тексте."""
-    try:
-        minutes = int(total_duration)
-    except ValueError:
-        return "?"
-    share = chunk_chars / total_chars if total_chars else 1
-    return str(max(1, round(minutes * share)))
-
-
-def summarize_meeting(url: str, model: str, duration: str, data: dict) -> tuple[str, str]:
-    """Тема и постановка по уже собранным пунктам.
-
-    Отдельным запросом, потому что тему нельзя брать из первого куска: начало
-    встречи — это «привет, как дела, у кого свет отключили», и заголовок вышел
-    бы про Wi-Fi. На вход идут только заголовки решений и задач, так что запрос
-    короткий и быстрый.
-    """
-    lines = [f"- {item['title']}" for item in data.get("decisions") or []]
-    lines += [f"- {item['assignee']}: {item['what']}" for item in data.get("tasks") or []]
-    if not lines:
-        return "Встреча", ""
-
-    schema = {
-        "type": "object",
-        "properties": {"topic": {"type": "string"}, "context": {"type": "string"}},
-        "required": ["topic", "context"],
-    }
-    prompt = (
-        f"Встреча длиной ~{duration} мин. Вот всё, о чём на ней договорились:\n\n"
-        + "\n".join(lines)
-        + "\n\nДай JSON: topic - тема встречи 2-5 слов без даты; context - 2-4 "
-        "предложения о том, чему была посвящена встреча. Только по этому списку, "
-        "ничего не добавляй."
-    )
-    try:
-        result, _, _ = call_ollama(
-            url, model, "Ты кратко называешь тему рабочей встречи. Отвечай СТРОГО JSON.",
-            prompt, schema, pick_context_window(len(prompt) + 400, 512), 512,
-        )
-        return result.get("topic") or "Встреча", result.get("context") or ""
-    except SystemExit:
-        # Сшивка — украшение поверх готового разбора: если она не удалась,
-        # терять из-за этого собранные пункты нельзя.
-        return "Встреча", ""
 
 
 def build_schema(artifacts: set[str]) -> dict:
@@ -978,53 +744,19 @@ def main() -> int:
 
     ensure_ollama(args.url)
     schema = build_schema(artifacts)
-    started_all = time.monotonic()
 
-    chunks = split_transcript(transcript)
+    budget = output_budget(len(transcript))
+    num_ctx = pick_context_window(len(SYSTEM_PROMPT) + len(user_prompt), budget)
     print(
-        f"==> syncpack: локально на {args.model}, {len(transcript)} символов — "
-        f"разбираю по частям ({len(chunks)})",
+        f"==> syncpack: локально на {args.model}, окно {num_ctx} токенов "
+        f"({len(transcript)} символов транскрипта)",
         file=sys.stderr,
     )
-
-    parts = []
-    for index, chunk in enumerate(chunks, 1):
-        chunk_minutes = duration_of_chunk(args.duration, len(chunk), len(transcript))
-        chunk_prompt = USER_TEMPLATE.format(
-            date=args.date,
-            duration=chunk_minutes,
-            volume_hint=(
-                f"Это часть {index} из {len(chunks)} записи встречи, примерно "
-                f"{chunk_minutes} мин разговора. Разбирай ТОЛЬКО её, целиком и "
-                "подробно: соседние части разберут отдельно, дублировать их не "
-                "нужно, а пропущенное здесь не подберёт никто. Мелкие "
-                "договорённости («это скипаем», «спросим у такого-то», «ждём "
-                "тег») - такие же решения, как крупные."
-            ),
-            spec_hint=SPEC_HINT if want_spec else "",
-            transcript=chunk,
-        )
-        budget = output_budget(len(chunk))
-        num_ctx = pick_context_window(len(SYSTEM_PROMPT) + len(chunk_prompt), budget)
-        part, elapsed, _ = call_ollama(
-            args.url, args.model, SYSTEM_PROMPT, chunk_prompt, schema, num_ctx, budget
-        )
-        parts.append(part)
-        print(
-            f"    часть {index}/{len(chunks)}: {elapsed:.1f} с, "
-            f"решений {len(part.get('decisions') or [])}, задач {len(part.get('tasks') or [])}",
-            file=sys.stderr,
-        )
-
-    data = merge_parts(parts, want_spec)
-    missed = collect_missed(args.url, args.model, transcript, args.duration, data, schema)
-    if missed:
-        data = merge_parts([data, missed], want_spec)
-    data["topic"], data["context"] = summarize_meeting(
-        args.url, args.model, args.duration, data
+    data, elapsed, load_seconds = call_ollama(
+        args.url, args.model, SYSTEM_PROMPT, user_prompt, schema, num_ctx, budget
     )
     print(
-        f"==> syncpack: разбор готов за {time.monotonic() - started_all:.1f} с, "
+        f"==> syncpack: разбор готов за {elapsed:.1f} с (загрузка модели {load_seconds:.1f} с), "
         f"решений {len(data.get('decisions') or [])}, задач {len(data.get('tasks') or [])}",
         file=sys.stderr,
     )
