@@ -109,6 +109,11 @@ final class RecordingController {
     private var systemSilentSince: Date?
     /// Уведомление о неподнимающемся канале — один раз за сессию записи.
     private var notifiedAboutSilence = false
+    /// Когда последний раз пересобирали системный захват. Проверка тишины
+    /// висит на таймере уровней, а он тикает десять раз в секунду: без этой
+    /// отметки лимит из трёх попыток выбирался за треть секунды, то есть три
+    /// пересборки подряд, ни одна из которых не успевала подняться.
+    private var lastSystemRebuildAt: Date?
     private let systemLevelBox = LevelMeter()
 
     init(settings: SettingsStore = SettingsStore()) {
@@ -135,6 +140,7 @@ final class RecordingController {
         systemSilentSince = nil
         systemSilenceRebuilds = 0
         notifiedAboutSilence = false
+        lastSystemRebuildAt = nil
         lastTranscriptURL = nil
         packState = .none
         disableSuddenTermination()
@@ -505,7 +511,10 @@ final class RecordingController {
             Task { @MainActor in
                 self?.systemSilentSince = nil
                 self?.systemSilenceRebuilds = 0
-                self?.notifiedAboutSilence = false
+                // `notifiedAboutSilence` НЕ сбрасывается: он живёт до конца
+                // сессии записи. Сброс здесь означал бы новое уведомление на
+                // каждый эпизод тишины, а сказать «собеседников не слышно»
+                // осмысленно один раз за созвон — дальше человек уже знает.
             }
         }
     }
@@ -541,27 +550,34 @@ final class RecordingController {
 
         let speakingRecently = lastMicSoundAt.map { now.timeIntervalSince($0) < 30 } ?? false
         let silentFor = now.timeIntervalSince(systemSilentSince ?? now)
-        let looksBroken = speakingRecently || silentFor > 60
+        // Пороги в секундах, а не «сразу»: пока говоришь ты, собеседники
+        // молчат — это самая обычная половина разговора, и живьём 18.08 она
+        // давала ложную тревогу каждые пару минут. Тридцати секунд монолога
+        // хватает с запасом, а мёртвый тап 17.08 молчал восемь минут и в
+        // любой из этих порогов попадает.
+        let looksBroken = (speakingRecently && silentFor > 30) || silentFor > 90
 
-        guard looksBroken else {
-            // Обычная пауза в разговоре — не событие. Первая версия дёргала
-            // человека на каждой тишине дольше пяти секунд, то есть десятки
-            // раз за созвон: уведомление, которое приходит без повода, учат
-            // смахивать не глядя, и тогда оно не сработает в тот раз, когда
-            // действительно нужно.
-            return
-        }
+        guard looksBroken else { return }
+
+        // Пересборки не чаще раза в 15 секунд: тап поднимается не мгновенно,
+        // и три попытки, выпущенные подряд за треть секунды, проверяют не
+        // канал, а скорость таймера. Каждая из них к тому же рвёт запись.
+        if let last = lastSystemRebuildAt, now.timeIntervalSince(last) < 15 { return }
 
         guard systemSilenceRebuilds < 3 else { return }
         systemSilenceRebuilds += 1
-        let reason = speakingRecently ? "микрофон слышит" : "тишина \(Int(silentFor)) с"
+        lastSystemRebuildAt = now
+        let reason = speakingRecently ? "микрофон слышит, канал молчит \(Int(silentFor)) с" : "тишина \(Int(silentFor)) с"
         Log.file("system", "тишина в системном канале (\(reason)) — пересобираю захват, попытка \(systemSilenceRebuilds)")
         scheduleSystemRebuild()
 
         // Говорим человеку только когда сами не справились: две пересборки
         // подряд означают, что канал не поднимается и запись идёт без
         // собеседников — вот это стоит его внимания посреди разговора.
-        if systemSilenceRebuilds >= 2, !notifiedAboutSilence {
+        // `notify: false` приходит с таймера уровней и означает «проверь, но
+        // не дёргай»: раньше этот параметр объявляли и не читали, поэтому
+        // каждый эпизод тишины кончался пушем.
+        if notify, systemSilenceRebuilds >= 2, !notifiedAboutSilence {
             notifiedAboutSilence = true
             notifier.notifySystemAudioSilent()
         }
