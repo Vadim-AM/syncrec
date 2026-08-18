@@ -49,17 +49,17 @@ CHARS_PER_TOKEN = 2.5
 
 REQUEST_TIMEOUT_SECONDS = 900
 
-# Длинные встречи разбираются по частям. Один проход по сорокаминутному
+# Разбор идёт по частям ВСЕГДА, независимо от длительности встречи: пороги
+# по объёму текста и по минутам сняты 18.08 - семнадцатиминутная встреча
+# промахнулась мимо порога на 338 символов и разобралась вдвое беднее, а
+# угадывать «этой хватит одного прохода» не за чем. Минута лишнего счёта
+# дешевле потерянной договорённости.
+#
+# Прежнее обоснование: Один проход по сорокаминутному
 # транскрипту физически влезает в окно, но модель на нём резюмирует: 18.08
 # сорок три минуты дали столько же пунктов, сколько одиннадцать. На куске в
 # десять-пятнадцать минут сжимать нечего, и разбор получается подробным.
 # Цена — несколько запросов вместо одного, то есть примерно вдвое дольше.
-LONG_TRANSCRIPT_CHARS = 4500
-# ...или дольше двенадцати минут, даже если символов меньше. Порог по одному
-# объёму текста промахивается: в этих записях плотность речи около сорока слов
-# в минуту, и семнадцатиминутная встреча 18.08 дала 4162 символа - на 338
-# меньше порога, так что разбиралась одним проходом и дала семь пунктов.
-LONG_MEETING_MINUTES = 12
 # Кусок примерно на десять минут разговора. Дробить мельче, чем «разговор,
 # который целиком держишь в голове», смысла нет, а крупнее — модель снова
 # начинает сжимать: на 4200 символах сорокаминутная встреча дала 17 пунктов,
@@ -980,76 +980,54 @@ def main() -> int:
     schema = build_schema(artifacts)
     started_all = time.monotonic()
 
-    try:
-        meeting_minutes = int(args.duration)
-    except ValueError:
-        meeting_minutes = 0
+    chunks = split_transcript(transcript)
+    print(
+        f"==> syncpack: локально на {args.model}, {len(transcript)} символов — "
+        f"разбираю по частям ({len(chunks)})",
+        file=sys.stderr,
+    )
 
-    if len(transcript) <= LONG_TRANSCRIPT_CHARS and meeting_minutes <= LONG_MEETING_MINUTES:
-        budget = output_budget(len(transcript))
-        num_ctx = pick_context_window(len(SYSTEM_PROMPT) + len(user_prompt), budget)
-        print(
-            f"==> syncpack: локально на {args.model}, окно {num_ctx} токенов "
-            f"({len(transcript)} символов транскрипта)",
-            file=sys.stderr,
+    parts = []
+    for index, chunk in enumerate(chunks, 1):
+        chunk_minutes = duration_of_chunk(args.duration, len(chunk), len(transcript))
+        chunk_prompt = USER_TEMPLATE.format(
+            date=args.date,
+            duration=chunk_minutes,
+            volume_hint=(
+                f"Это часть {index} из {len(chunks)} записи встречи, примерно "
+                f"{chunk_minutes} мин разговора. Разбирай ТОЛЬКО её, целиком и "
+                "подробно: соседние части разберут отдельно, дублировать их не "
+                "нужно, а пропущенное здесь не подберёт никто. Мелкие "
+                "договорённости («это скипаем», «спросим у такого-то», «ждём "
+                "тег») - такие же решения, как крупные."
+            ),
+            spec_hint=SPEC_HINT if want_spec else "",
+            transcript=chunk,
         )
-        data, elapsed, load_seconds = call_ollama(
-            args.url, args.model, SYSTEM_PROMPT, user_prompt, schema, num_ctx, budget
+        budget = output_budget(len(chunk))
+        num_ctx = pick_context_window(len(SYSTEM_PROMPT) + len(chunk_prompt), budget)
+        part, elapsed, _ = call_ollama(
+            args.url, args.model, SYSTEM_PROMPT, chunk_prompt, schema, num_ctx, budget
         )
+        parts.append(part)
         print(
-            f"==> syncpack: разбор готов за {elapsed:.1f} с (загрузка модели {load_seconds:.1f} с), "
-            f"решений {len(data.get('decisions') or [])}, задач {len(data.get('tasks') or [])}",
-            file=sys.stderr,
-        )
-    else:
-        chunks = split_transcript(transcript)
-        print(
-            f"==> syncpack: локально на {args.model}, {len(transcript)} символов — "
-            f"разбираю по частям ({len(chunks)})",
+            f"    часть {index}/{len(chunks)}: {elapsed:.1f} с, "
+            f"решений {len(part.get('decisions') or [])}, задач {len(part.get('tasks') or [])}",
             file=sys.stderr,
         )
 
-        parts = []
-        for index, chunk in enumerate(chunks, 1):
-            chunk_minutes = duration_of_chunk(args.duration, len(chunk), len(transcript))
-            chunk_prompt = USER_TEMPLATE.format(
-                date=args.date,
-                duration=chunk_minutes,
-                volume_hint=(
-                    f"Это часть {index} из {len(chunks)} записи встречи, примерно "
-                    f"{chunk_minutes} мин разговора. Разбирай ТОЛЬКО её, целиком и "
-                    "подробно: соседние части разберут отдельно, дублировать их не "
-                    "нужно, а пропущенное здесь не подберёт никто. Мелкие "
-                    "договорённости («это скипаем», «спросим у такого-то», «ждём "
-                    "тег») - такие же решения, как крупные."
-                ),
-                spec_hint=SPEC_HINT if want_spec else "",
-                transcript=chunk,
-            )
-            budget = output_budget(len(chunk))
-            num_ctx = pick_context_window(len(SYSTEM_PROMPT) + len(chunk_prompt), budget)
-            part, elapsed, _ = call_ollama(
-                args.url, args.model, SYSTEM_PROMPT, chunk_prompt, schema, num_ctx, budget
-            )
-            parts.append(part)
-            print(
-                f"    часть {index}/{len(chunks)}: {elapsed:.1f} с, "
-                f"решений {len(part.get('decisions') or [])}, задач {len(part.get('tasks') or [])}",
-                file=sys.stderr,
-            )
-
-        data = merge_parts(parts, want_spec)
-        missed = collect_missed(args.url, args.model, transcript, args.duration, data, schema)
-        if missed:
-            data = merge_parts([data, missed], want_spec)
-        data["topic"], data["context"] = summarize_meeting(
-            args.url, args.model, args.duration, data
-        )
-        print(
-            f"==> syncpack: разбор готов за {time.monotonic() - started_all:.1f} с, "
-            f"решений {len(data.get('decisions') or [])}, задач {len(data.get('tasks') or [])}",
-            file=sys.stderr,
-        )
+    data = merge_parts(parts, want_spec)
+    missed = collect_missed(args.url, args.model, transcript, args.duration, data, schema)
+    if missed:
+        data = merge_parts([data, missed], want_spec)
+    data["topic"], data["context"] = summarize_meeting(
+        args.url, args.model, args.duration, data
+    )
+    print(
+        f"==> syncpack: разбор готов за {time.monotonic() - started_all:.1f} с, "
+        f"решений {len(data.get('decisions') or [])}, задач {len(data.get('tasks') or [])}",
+        file=sys.stderr,
+    )
 
     # Проверка опор — диагностика, а не вето: цитата может быть верной по сути,
     # но пересказанной, и молча выбрасывать за это настоящее решение хуже, чем
