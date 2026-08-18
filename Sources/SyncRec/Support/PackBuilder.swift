@@ -21,6 +21,7 @@ final class PackBuilder: @unchecked Sendable {
     private var pending: [Job] = []
     private var batchTotal = 0
     private var batchDone = 0
+    private var lastBackend: PackBackend = .cloud
     private let logger = Log.logger("PackBuilder")
 
     /// Ни headless `claude -p`, ни локальный разбор своего предела не имеют —
@@ -90,6 +91,9 @@ final class PackBuilder: @unchecked Sendable {
         if pending.isEmpty {
             batchTotal = 0
             batchDone = 0
+            if lastBackend == .local {
+                releaseLocalModel()
+            }
             onStateChange?(false)
         } else {
             startNextIfIdle()
@@ -101,6 +105,7 @@ final class PackBuilder: @unchecked Sendable {
     private func runJob(_ job: Job) {
         let transcriptURL = job.transcriptURL
         let artifacts = job.artifacts
+        lastBackend = job.backend
         onStateChange?(true)
 
         guard let scriptPath = Self.resolveScriptPath() else {
@@ -228,6 +233,36 @@ final class PackBuilder: @unchecked Sendable {
         }
         timer.resume()
         timeoutTimer = timer
+    }
+
+    /// Просит Ollama выгрузить модель из памяти.
+    ///
+    /// Модель разбора занимает тридцать гигабайтов и по умолчанию висит ещё
+    /// пять минут после последнего запроса — на машине, где в это время
+    /// работают, это заметно. Внутри очереди выгружать нельзя (каждая встреча
+    /// платила бы холодный старт заново), поэтому только когда разбирать
+    /// больше нечего. Ошибки глотаются: не выгрузилось — Ollama сама отпустит
+    /// модель по своему таймауту.
+    private func releaseLocalModel() {
+        guard let url = URL(string: "http://localhost:11434/api/chat") else { return }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 10
+        let model = ProcessInfo.processInfo.environment["SYNCPACK_LOCAL_MODEL"] ?? "qwen3.8:27b-mtp-q8_0"
+        request.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "model": model,
+            "messages": [],
+            "keep_alive": 0,
+        ])
+
+        URLSession.shared.dataTask(with: request) { _, _, error in
+            if let error {
+                Log.file("syncpack", "выгрузка модели не удалась: \(error.localizedDescription)")
+            } else {
+                Log.file("syncpack", "модель выгружена из памяти")
+            }
+        }.resume()
     }
 
     // MARK: - Script resolution
