@@ -47,6 +47,7 @@ final class SystemAudioCapture: @unchecked Sendable {
     private var aggregateID = AudioObjectID(kAudioObjectUnknown)
     private var ioProcID: AudioDeviceIOProcID?
     private var tapFormat: AVAudioFormat?
+    private var formatListenerTapID: AudioObjectID?
 
     private var writer: CAFWriter?
     private var fileURL: URL?
@@ -203,6 +204,11 @@ final class SystemAudioCapture: @unchecked Sendable {
             throw CaptureError.tapFormatUnreadable(status)
         }
         tapFormat = format
+        // Формат тапа в лог: рассинхрон частоты выглядит как ускоренная,
+        // «мультяшная» речь собеседников и дорожка, оборвавшаяся раньше
+        // времени, — но в логе до 19.08 не было ничего, по чему это можно
+        // было бы отличить от умершего тапа.
+        Log.file("system", "формат тапа: \(Int(format.sampleRate)) Гц, \(format.channelCount) кан.")
 
         guard let outputDeviceID = CoreAudioUtils.defaultOutputDeviceID(),
               let outputUID = CoreAudioUtils.deviceUID(outputDeviceID) else {
@@ -244,6 +250,8 @@ final class SystemAudioCapture: @unchecked Sendable {
         let startStatus = AudioDeviceStart(aggregateID, newProcID)
         guard startStatus == noErr else { throw CaptureError.deviceStartFailed(startStatus) }
 
+        installFormatListener()
+
         // Watchdog: if nothing arrives within 2s this particular attempt is
         // stuck (seen with some Bluetooth outputs) — surface it as a failure
         // so the controller's retry/backoff cycle can try again, instead of
@@ -277,9 +285,48 @@ final class SystemAudioCapture: @unchecked Sendable {
 
     // MARK: - Teardown
 
+    /// Следит за форматом тапа. Прочитанный один раз при старте, он врёт,
+    /// стоит устройству вывода сменить частоту: Bluetooth-гарнитура при входе
+    /// в звонок уходит в режим HFP, тап продолжает отдавать данные, а мы
+    /// интерпретируем их по старому описанию. Живьём 19.08 это дало вдвое
+    /// ускоренную речь собеседников и дорожку, кончившуюся на пятой минуте
+    /// двенадцатиминутного созвона.
+    private func installFormatListener() {
+        guard #available(macOS 14.4, *), tapID != kAudioObjectUnknown else { return }
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioTapPropertyFormat,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = AudioObjectAddPropertyListenerBlock(tapID, &address, controlQueue) { [weak self] _, _ in
+            guard let self else { return }
+            Log.file("system", "формат тапа изменился — пересобираю захват")
+            do {
+                try self.rebuildLocked()
+            } catch {
+                self.onFailure?(error)
+            }
+        }
+        if status == noErr {
+            formatListenerTapID = tapID
+        }
+    }
+
+    private func removeFormatListener() {
+        guard #available(macOS 14.4, *), let listenerTapID = formatListenerTapID else { return }
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioTapPropertyFormat,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        AudioObjectRemovePropertyListenerBlock(listenerTapID, &address, controlQueue) { _, _ in }
+        formatListenerTapID = nil
+    }
+
     /// Shared by stop() and rebuild(). Order matters: Stop before destroying
     /// the IO proc, aggregate before the tap it wraps.
     private func teardownAudioObjects() {
+        removeFormatListener()
         if #available(macOS 14.4, *) {
             if let ioProcID {
                 AudioDeviceStop(aggregateID, ioProcID)

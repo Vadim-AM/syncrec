@@ -41,7 +41,13 @@ final class NativeWhisper: @unchecked Sendable {
     /// picked it (identical choice Speakeasy made on this same Mac, on
     /// different sample recordings): the two produced the same transcript
     /// bar punctuation, with warm-run latency within noise of each other.
-    static let modelFileName = "ggml-large-v3-turbo-q5_0.bin"
+    /// Переопределяется `SYNCREC_WHISPER_MODEL` — сравнивать распознаватели
+    /// иначе нельзя: имя веса зашито в константу, а пересобирать приложение
+    /// ради каждого прогона на одной и той же записи бессмысленно.
+    static var modelFileName: String {
+        ProcessInfo.processInfo.environment["SYNCREC_WHISPER_MODEL"]
+            ?? "ggml-large-v3-turbo-q5_0.bin"
+    }
 
     /// Silero VAD, ~800 KB. Whisper-large-v3-turbo hallucinates fluent,
     /// plausible-looking Russian on silence/near-silence input — confirmed
