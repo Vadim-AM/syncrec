@@ -244,7 +244,7 @@ final class SystemAudioCapture: @unchecked Sendable {
         // речь быстрее, дорожка обрывается на середине. Замерено на четырёх
         // записях подряд 18-19.08, отношение длин ровно 2.0; вмешательств в
         // захват при этом не было ни одного, так что дело не в пересборках.
-        let actualRate = alignAggregateRate(to: format.sampleRate)
+        let actualRate = aggregateSampleRate(fallback: format.sampleRate)
         if abs(actualRate - format.sampleRate) > 1 {
             // Агрегат не принял запрошенную частоту — верим ему, а не тапу:
             // темп данных задаёт устройство. Ресемплер приведёт что угодно
@@ -258,22 +258,21 @@ final class SystemAudioCapture: @unchecked Sendable {
         Log.file("system", "частота агрегата: \(Int(actualRate)) Гц, пишем как \(Int(tapFormat?.sampleRate ?? 0)) Гц")
     }
 
-    /// Просит агрегат работать на заданной частоте и возвращает ту, что он
-    /// в итоге держит. Расхождение с форматом тапа означает, что данные
-    /// пойдут не в том темпе, в каком мы их описываем.
-    private func alignAggregateRate(to desired: Double) -> Double {
+    /// Фактическая частота агрегата. Расхождение с форматом тапа означает,
+    /// что данные пойдут не в том темпе, в каком мы их описываем.
+    private func aggregateSampleRate(fallback desired: Double) -> Double {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyNominalSampleRate,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
-        var rate = desired
+        // ⛔ Частоту агрегата здесь НЕ задаём. Пробовали 19.08
+        // (AudioObjectSetPropertyData на kAudioDevicePropertyNominalSampleRate):
+        // устройство после этого перестаёт отдавать буферы вообще, watchdog
+        // убивает захват через 2 секунды, пересборка ставит новый watchdog —
+        // и так по кругу каждые 2 секунды всю запись. Канал собеседников
+        // выходил пустым. Только читаем.
         let size = UInt32(MemoryLayout<Double>.size)
-        let setStatus = AudioObjectSetPropertyData(aggregateID, &address, 0, nil, size, &rate)
-        if setStatus != noErr {
-            logger.warning("Не удалось задать частоту агрегата: \(setStatus, privacy: .public)")
-        }
-
         var actual: Double = 0
         var actualSize = size
         let getStatus = AudioObjectGetPropertyData(aggregateID, &address, 0, nil, &actualSize, &actual)
