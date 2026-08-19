@@ -47,7 +47,6 @@ final class SystemAudioCapture: @unchecked Sendable {
     private var aggregateID = AudioObjectID(kAudioObjectUnknown)
     private var ioProcID: AudioDeviceIOProcID?
     private var tapFormat: AVAudioFormat?
-    private var formatListenerTapID: AudioObjectID?
 
     private var writer: CAFWriter?
     private var fileURL: URL?
@@ -64,6 +63,7 @@ final class SystemAudioCapture: @unchecked Sendable {
     private var everReportedFirstBuffer = false
     private var attemptProducedBuffer = false
     private var watchdogFired = false
+    private var loggedBufferShape = false
 
     private(set) var isRunning = false
 
@@ -129,6 +129,7 @@ final class SystemAudioCapture: @unchecked Sendable {
         everReportedFirstBuffer = false
         attemptProducedBuffer = false
         watchdogFired = false
+        loggedBufferShape = false
         fileURL = url
 
         writer = try CAFWriter(url: url)
@@ -232,6 +233,51 @@ final class SystemAudioCapture: @unchecked Sendable {
         status = AudioHardwareCreateAggregateDevice(aggregateDict as CFDictionary, &newAggregateID)
         guard status == noErr else { throw CaptureError.aggregateCreationFailed(status) }
         aggregateID = newAggregateID
+
+        // Частота агрегата задаётся явно, а формат тапа перечитывается после
+        // этого.
+        //
+        // Иначе бывает так: тап рапортует 48 кГц, а данные идут с частотой
+        // sub-device — Bluetooth-гарнитура в режиме звонка работает на 24 кГц.
+        // За секунду реального времени приходит вдвое меньше кадров, чем
+        // заявлено, и час разговора записывается как полчаса: голоса выше,
+        // речь быстрее, дорожка обрывается на середине. Замерено на четырёх
+        // записях подряд 18-19.08, отношение длин ровно 2.0; вмешательств в
+        // захват при этом не было ни одного, так что дело не в пересборках.
+        let actualRate = alignAggregateRate(to: format.sampleRate)
+        if abs(actualRate - format.sampleRate) > 1 {
+            // Агрегат не принял запрошенную частоту — верим ему, а не тапу:
+            // темп данных задаёт устройство. Ресемплер приведёт что угодно
+            // к 48 кГц моно.
+            var alignedASBD = asbd
+            alignedASBD.mSampleRate = actualRate
+            if let alignedFormat = AVAudioFormat(streamDescription: &alignedASBD) {
+                tapFormat = alignedFormat
+            }
+        }
+        Log.file("system", "частота агрегата: \(Int(actualRate)) Гц, пишем как \(Int(tapFormat?.sampleRate ?? 0)) Гц")
+    }
+
+    /// Просит агрегат работать на заданной частоте и возвращает ту, что он
+    /// в итоге держит. Расхождение с форматом тапа означает, что данные
+    /// пойдут не в том темпе, в каком мы их описываем.
+    private func alignAggregateRate(to desired: Double) -> Double {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var rate = desired
+        let size = UInt32(MemoryLayout<Double>.size)
+        let setStatus = AudioObjectSetPropertyData(aggregateID, &address, 0, nil, size, &rate)
+        if setStatus != noErr {
+            logger.warning("Не удалось задать частоту агрегата: \(setStatus, privacy: .public)")
+        }
+
+        var actual: Double = 0
+        var actualSize = size
+        let getStatus = AudioObjectGetPropertyData(aggregateID, &address, 0, nil, &actualSize, &actual)
+        return getStatus == noErr && actual > 0 ? actual : desired
     }
 
     private func installIOProcAndStart() throws {
@@ -249,8 +295,6 @@ final class SystemAudioCapture: @unchecked Sendable {
 
         let startStatus = AudioDeviceStart(aggregateID, newProcID)
         guard startStatus == noErr else { throw CaptureError.deviceStartFailed(startStatus) }
-
-        installFormatListener()
 
         // Watchdog: if nothing arrives within 2s this particular attempt is
         // stuck (seen with some Bluetooth outputs) — surface it as a failure
@@ -270,6 +314,23 @@ final class SystemAudioCapture: @unchecked Sendable {
             return
         }
 
+        // Разовый снимок первого буфера: как описан формат и что реально
+        // пришло. Канал собеседников дважды записался вдвое быстрее реального
+        // времени при формально верных 48 кГц - значит расходится не частота,
+        // а трактовка раскладки буферов, и увидеть это можно только здесь.
+        if !loggedBufferShape {
+            loggedBufferShape = true
+            let list = inInputData.pointee
+            let asbd = format.streamDescription.pointee
+            let shape = "буферов=\(list.mNumberBuffers) байт=\(list.mBuffers.mDataByteSize)"
+                + " каналов_в_буфере=\(list.mBuffers.mNumberChannels)"
+                + " frameLength=\(buffer.frameLength)"
+                + " формат=\(Int(asbd.mSampleRate))Гц/\(asbd.mChannelsPerFrame)кан"
+                + " bytesPerFrame=\(asbd.mBytesPerFrame)"
+                + " interleaved=\(format.isInterleaved)"
+            Log.file("system", "буфер тапа: " + shape)
+        }
+
         attemptProducedBuffer = true
         if !everReportedFirstBuffer {
             everReportedFirstBuffer = true
@@ -285,48 +346,9 @@ final class SystemAudioCapture: @unchecked Sendable {
 
     // MARK: - Teardown
 
-    /// Следит за форматом тапа. Прочитанный один раз при старте, он врёт,
-    /// стоит устройству вывода сменить частоту: Bluetooth-гарнитура при входе
-    /// в звонок уходит в режим HFP, тап продолжает отдавать данные, а мы
-    /// интерпретируем их по старому описанию. Живьём 19.08 это дало вдвое
-    /// ускоренную речь собеседников и дорожку, кончившуюся на пятой минуте
-    /// двенадцатиминутного созвона.
-    private func installFormatListener() {
-        guard #available(macOS 14.4, *), tapID != kAudioObjectUnknown else { return }
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioTapPropertyFormat,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        let status = AudioObjectAddPropertyListenerBlock(tapID, &address, controlQueue) { [weak self] _, _ in
-            guard let self else { return }
-            Log.file("system", "формат тапа изменился — пересобираю захват")
-            do {
-                try self.rebuildLocked()
-            } catch {
-                self.onFailure?(error)
-            }
-        }
-        if status == noErr {
-            formatListenerTapID = tapID
-        }
-    }
-
-    private func removeFormatListener() {
-        guard #available(macOS 14.4, *), let listenerTapID = formatListenerTapID else { return }
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioTapPropertyFormat,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        AudioObjectRemovePropertyListenerBlock(listenerTapID, &address, controlQueue) { _, _ in }
-        formatListenerTapID = nil
-    }
-
     /// Shared by stop() and rebuild(). Order matters: Stop before destroying
     /// the IO proc, aggregate before the tap it wraps.
     private func teardownAudioObjects() {
-        removeFormatListener()
         if #available(macOS 14.4, *) {
             if let ioProcID {
                 AudioDeviceStop(aggregateID, ioProcID)
