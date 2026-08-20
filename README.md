@@ -143,3 +143,5 @@ Metal-ускорение на Apple Silicon — без Python/uv/ffmpeg) и по
   ```
   tccutil reset All com.syncrec.app
   ```
+
+## License — MIT, see LICENSE

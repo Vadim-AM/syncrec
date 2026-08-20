@@ -372,7 +372,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency UNUser
     /// `SYNCPACK_VAULT` pointed elsewhere — has no meaningful Obsidian URI,
     /// so it falls back to just revealing the file.
     private func openInObsidian(notePath: String) {
-        let vaultRoot = "/Users/me/Documents/Vault"
+        let vaultRoot = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/Vault").path
         guard notePath.hasPrefix(vaultRoot + "/") else {
             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: notePath)])
             return
