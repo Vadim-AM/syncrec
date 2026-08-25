@@ -52,10 +52,53 @@ REQUEST_TIMEOUT_SECONDS = 900
 
 
 # --------------------------------------------------------------------------
+# --------------------------------------------------------------------------
+# Персонализация
+# --------------------------------------------------------------------------
+#
+# Кто пользуется инструментом, где работает и каким жаргоном говорит — не дело
+# репозитория. Раньше это было вшито в промпты (имя, должность, работодатель,
+# внутренние прозвища и словарь сокращений), то есть уезжало в каждый клон.
+#
+# Источники, в порядке приоритета: переменная окружения, затем локальный файл
+# рядом с логом приложения (он вне git), затем нейтральный дефолт.
+
+PERSONA_DIR = pathlib.Path.home() / "Library" / "Application Support" / "SyncRec"
+
+
+def _personal_value(env_name: str, file_name: str, default: str) -> str:
+    from_env = os.environ.get(env_name)
+    if from_env:
+        return from_env.strip()
+    path = PERSONA_DIR / file_name
+    if path.exists():
+        text = path.read_text(encoding="utf-8").strip()
+        if text:
+            return text
+    return default
+
+
+def persona() -> str:
+    return _personal_value(
+        "SYNCPACK_PERSONA", "persona.txt",
+        "ассистент, разбирающий рабочие встречи",
+    )
+
+
+def note_tags() -> str:
+    return _personal_value("SYNCPACK_NOTE_TAGS", "note-tags.txt", "meeting")
+
+
+def glossary() -> str:
+    """Словарь сокращений для распознавателя. Пусто — блока в промпте нет."""
+    text = _personal_value("SYNCPACK_GLOSSARY", "glossary.txt", "")
+    return f"\n   Словарь: {text}" if text else ""
+
+
 # Промпт и схема
 # --------------------------------------------------------------------------
 
-FREE_SYSTEM_PROMPT = """\
+FREE_SYSTEM_PROMPT_TEMPLATE = """\
 Ты разбираешь транскрипт рабочей встречи и пишешь по нему рабочую заметку.
 
 Правила:
@@ -67,18 +110,18 @@ FREE_SYSTEM_PROMPT = """\
 3. Имя исполнителя ставь, только если человеку поручили вслух или он сам
    взял задачу. Упомянут в разговоре - это НЕ значит, что он исполнитель.
    Говорящий от первого лица по имени обычно не назван - так и пиши.
-4. Термины и прозвища, которые прозвучали («смежники», «шальная
-   оптимизация»), сохраняй как есть. Не заменяй их обобщениями вроде
-   «внешние стороны» - в них теряется смысл.
-5. Транскрипт распознан автоматически (whisper) и содержит ошибки. Словарь:
-   словарь рабочих сокращений задаётся вне репозитория,
-   MCP - в транскрипте бывает «эмсипи»,
-   прот/прод - продакшн-стенд.
+4. Термины и прозвища, которые прозвучали, сохраняй как есть. Не заменяй
+   их обобщениями вроде «внешние стороны» - в них теряется смысл.
+5. Транскрипт распознан автоматически (whisper) и содержит ошибки.
    Слово, абсурдное в рабочем контексте, - ошибка распознавания, а не
-   цитата: «расистический вход» это российский вход, «в кубани» - в кубере.
-   Незнакомое сокращение оставляй как есть, расшифровку не выдумывай.
+   цитата.
+   Незнакомое сокращение оставляй как есть, расшифровку не выдумывай.{glossary}
 6. Язык - русский. Пунктуация: обычный дефис « - » вместо длинного тире.
 """
+
+
+def free_system_prompt() -> str:
+    return FREE_SYSTEM_PROMPT_TEMPLATE.replace("{glossary}", glossary())
 
 FREE_USER_TEMPLATE = """\
 Встреча {date}, длительность ~{duration} мин.
@@ -257,8 +300,9 @@ def build_schema(artifacts: set[str]) -> dict:
                     "properties": {
                         "title": {"type": "string"},
                         "detail": {"type": "string"},
+                        "evidence": {"type": "string"},
                     },
-                    "required": ["title", "detail"],
+                    "required": ["title", "detail", "evidence"],
                 },
             },
             "tasks": {
@@ -268,8 +312,9 @@ def build_schema(artifacts: set[str]) -> dict:
                     "properties": {
                         "assignee": {"type": "string"},
                         "what": {"type": "string"},
+                        "evidence": {"type": "string"},
                     },
-                    "required": ["assignee", "what"],
+                    "required": ["assignee", "what", "evidence"],
                 },
             },
             "open_questions": string_list,
@@ -344,7 +389,7 @@ def call_ollama_text(
     try:
         with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
             body = json.loads(response.read().decode("utf-8"))
-    except urllib.error.URLError as error:
+    except (urllib.error.URLError, TimeoutError) as error:
         raise SystemExit(f"error: Ollama недоступна на {url}: {error}") from error
     elapsed = time.monotonic() - started
     content = body.get("message", {}).get("content", "")
@@ -389,7 +434,7 @@ def call_ollama(
     try:
         with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
             body = json.loads(response.read().decode("utf-8"))
-    except urllib.error.URLError as error:
+    except (urllib.error.URLError, TimeoutError) as error:
         raise SystemExit(f"error: Ollama недоступна на {url}: {error}") from error
     elapsed = time.monotonic() - started
 
@@ -443,6 +488,34 @@ def normalize_for_match(text: str) -> str:
     return re.sub(r"[^а-яa-z0-9]+", " ", lowered).strip()
 
 
+def verify_evidence(data: dict, transcript: str) -> tuple[int, int]:
+    """Сверяет дословные цитаты пунктов с транскриптом.
+
+    Возвращает (подтверждено, всего). Доля печатается в stderr и попадает в
+    журнал приложения: её падение — первый признак, что модель начала
+    сочинять. Сами цитаты в заметку не идут, они нужны только здесь.
+
+    Проверка была описана как работающая, но фактически отсутствовала: поле
+    `evidence` из схемы исчезло, сверка не вызывалась ни разу, а приложение
+    искало в выводе строку, которую никто не печатал.
+    """
+    haystack = normalize_for_match(transcript)
+    confirmed = 0
+    total = 0
+    for section in ("decisions", "tasks"):
+        for item in data.get(section) or []:
+            quote = (item.get("evidence") or "").strip()
+            if not quote:
+                total += 1
+                continue
+            total += 1
+            needle = normalize_for_match(quote)
+            # Короткие обрывки совпадают со всем подряд — на них не опираемся.
+            if len(needle) >= 12 and needle in haystack:
+                confirmed += 1
+    return confirmed, total
+
+
 def unique_path(path: pathlib.Path) -> pathlib.Path:
     """Свободное имя рядом с занятым: `… (2).md`, `… (3).md`.
 
@@ -490,7 +563,7 @@ def render_note(data: dict, date: str, duration: str, related: list[str], want_s
     lines = [
         "---",
         "type: decision",
-        "tags: [meeting]",
+        f"tags: [{note_tags()}]",
         "status: in-progress",
         f"date: {date}",
         f"updated: {date}",
@@ -813,7 +886,8 @@ def main() -> int:
     schema = build_schema(artifacts)
 
     budget = output_budget(len(transcript))
-    num_ctx = pick_context_window(len(FREE_SYSTEM_PROMPT) + len(user_prompt), budget)
+    system_prompt = free_system_prompt()
+    num_ctx = pick_context_window(len(system_prompt) + len(user_prompt), budget)
     print(
         f"==> syncpack: локально на {args.model}, окно {num_ctx} токенов "
         f"({len(transcript)} символов транскрипта)",
@@ -822,7 +896,7 @@ def main() -> int:
     # Первый этап — свободный текст, без всякой схемы: под грамматикой JSON
     # модель отвечает заметно суше.
     note_text, elapsed, load_seconds = call_ollama_text(
-        args.url, args.model, FREE_SYSTEM_PROMPT, user_prompt, num_ctx, budget
+        args.url, args.model, system_prompt, user_prompt, num_ctx, budget
     )
     print(
         f"==> syncpack: разбор готов за {elapsed:.1f} с (загрузка модели {load_seconds:.1f} с), "
@@ -830,6 +904,11 @@ def main() -> int:
         file=sys.stderr,
     )
     data = structure_note(args.url, args.model, note_text, schema)
+
+    confirmed, total = verify_evidence(data, transcript)
+    if total:
+        share = round(confirmed * 100 / total)
+        print(f"цитатами подтверждено: {confirmed}/{total} ({share}%)", file=sys.stderr)
     print(
         f"==> syncpack: решений {len(data.get('decisions') or [])}, "
         f"задач {len(data.get('tasks') or [])}",

@@ -87,8 +87,28 @@ fi
 
 # Подстановка шаблона: python3, не sed — транскрипт содержит /, &, переносы.
 PROMPT="$(python3 - "$TEMPLATE" "$TRANSCRIPT" "$DATE" "$BASENAME" "$DURATION_MIN" "$VAULT" "$DESKTOP" "$SYNCPACK_ARTIFACTS" <<'PY'
-import sys, pathlib
+import sys, pathlib, os
 tpl, transcript, date, name, duration, vault, desktop, artifacts = sys.argv[1:9]
+
+# Персонализация живёт вне репозитория — переменная окружения, иначе
+# локальный файл рядом с логом приложения, иначе нейтральный дефолт.
+# Раньше имя, должность, работодатель и внутренний жаргон были вшиты прямо
+# в шаблон и уезжали в каждый клон публичного репозитория.
+PERSONA_DIR = pathlib.Path.home() / "Library" / "Application Support" / "SyncRec"
+
+def personal(env_name, file_name, default):
+    value = os.environ.get(env_name)
+    if value:
+        return value.strip()
+    path = PERSONA_DIR / file_name
+    if path.exists() and path.read_text(encoding="utf-8").strip():
+        return path.read_text(encoding="utf-8").strip()
+    return default
+
+persona = personal("SYNCPACK_PERSONA", "persona.txt", "ассистент, разбирающий рабочие встречи")
+note_tags = personal("SYNCPACK_NOTE_TAGS", "note-tags.txt", "meeting")
+glossary_raw = personal("SYNCPACK_GLOSSARY", "glossary.txt", "")
+glossary = f" Словарь распознавателя: {glossary_raw}" if glossary_raw else ""
 
 wanted = {a.strip() for a in artifacts.split(",") if a.strip()}
 lines = []
@@ -105,7 +125,8 @@ text = pathlib.Path(tpl).read_text(encoding="utf-8")
 tr = pathlib.Path(transcript).read_text(encoding="utf-8")
 for key, value in (("{{TRANSCRIPT}}", tr), ("{{DATE}}", date), ("{{AUDIO_NAME}}", name),
                    ("{{DURATION_MIN}}", duration), ("{{VAULT}}", vault), ("{{DESKTOP}}", desktop),
-                   ("{{ARTIFACTS}}", artifacts_block)):
+                   ("{{ARTIFACTS}}", artifacts_block), ("{{PERSONA}}", persona),
+                   ("{{NOTE_TAGS}}", note_tags), ("{{GLOSSARY}}", glossary)):
     text = text.replace(key, value)
 sys.stdout.write(text)
 PY
@@ -120,14 +141,42 @@ echo "==> syncpack: date=$DATE audio=$BASENAME duration=${DURATION_MIN}min vault
 
 MODEL_ARGS=(--model claude-opus-5 --max-budget-usd 2)
 
-OUTPUT="$("$CLAUDE_BIN" -p "$PROMPT" \
+# claude запускается в фоне с ловушкой на сигналы, а не в подстановке
+# команд. Причина: приложение прибивает задание по таймауту через
+# `terminate()`, который приходит ЭТОМУ скрипту. Внутри `$( )` клиент был
+# ребёнком, сигнал ему не адресовался и по группе не рассылался — bash
+# умирал, приложение показывало «пакет не собрался», а осиротевший claude
+# продолжал работать и мог дописать файлы в волт задним числом.
+CLAUDE_PID=""
+CLAUDE_OUT="$(mktemp -t syncpack)"
+cleanup_claude() {
+    if [ -n "$CLAUDE_PID" ] && kill -0 "$CLAUDE_PID" 2>/dev/null; then
+        kill -TERM "$CLAUDE_PID" 2>/dev/null || true
+    fi
+    rm -f "$CLAUDE_OUT"
+}
+trap cleanup_claude TERM INT EXIT
+
+"$CLAUDE_BIN" -p "$PROMPT" \
     --add-dir "$(dirname "$TRANSCRIPT")" \
     --add-dir "$VAULT" \
     --add-dir "$DESKTOP" \
     --permission-mode acceptEdits \
     --allowedTools "Read,Glob,Grep,Write,Edit" \
     "${MODEL_ARGS[@]}" \
-    --output-format text)"
+    --output-format text > "$CLAUDE_OUT" &
+CLAUDE_PID=$!
+
+CLAUDE_STATUS=0
+wait "$CLAUDE_PID" || CLAUDE_STATUS=$?
+CLAUDE_PID=""
+OUTPUT="$(cat "$CLAUDE_OUT")"
+
+if [ "$CLAUDE_STATUS" -ne 0 ]; then
+    echo "error: claude завершился с кодом $CLAUDE_STATUS" >&2
+    echo "$OUTPUT" >&2
+    exit "$CLAUDE_STATUS"
+fi
 
 # Контракт: в выводе обязаны быть строки для того, что просили собрать —
 # и только для него. Требовать обе строки безусловно нельзя с тех пор, как

@@ -49,15 +49,12 @@ final class Transcriber: @unchecked Sendable {
     }
 
     /// Drops everything still queued — called on Quit, which must never wait
-    /// minutes on a transcription. Unlike the old subprocess-based version,
-    /// this can't reach into an in-flight `whisper_full` call and abort it:
-    /// whisper.cpp has no cheap cancel short of a custom `abort_callback`,
-    /// which isn't wired up here (out of scope — see the handoff report).
-    /// That's a no-op in practice, not a regression: `AppDelegate.applicationShouldTerminate`
-    /// never waited for this queue to drain either, old or new — it cancels
-    /// then returns `.terminateNow`/`.terminateLater` immediately, so the
-    /// process ends mid-call exactly as readily as it always could mid-SIGTERM.
+    /// minutes on a transcription. Теперь прерывает и то, что уже считается:
+    /// `abort_callback` у whisper.cpp подключён, и `whisper_full` выходит на
+    /// ближайшем окне вместо того, чтобы досчитывать часовую запись в
+    /// умирающем процессе.
     func cancelAll() {
+        nativeWhisper.cancel()
         queue.async { [weak self] in
             self?.pending.removeAll()
         }

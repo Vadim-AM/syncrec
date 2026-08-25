@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import os
 import whisper
 
 /// In-process replacement for the old `mlx_whisper` (via `uvx`) subprocess:
@@ -35,6 +36,19 @@ final class NativeWhisper: @unchecked Sendable {
     /// before touching UI, same as `Transcriber` already does for its other
     /// callbacks.
     private var currentProgressHandler: ((Int) -> Void)?
+
+    /// Флаг отмены для `abort_callback`. Читается из C-колбэка в потоке
+    /// `whisper_full`, ставится с любого потока в `cancel()` — отсюда лок,
+    /// а не просто Bool.
+    private let cancelFlag = OSAllocatedUnfairLock<Bool>(initialState: false)
+
+    var isCancelled: Bool { cancelFlag.withLock { $0 } }
+
+    /// Просит текущий разбор остановиться. Реально прерывает `whisper_full`
+    /// (через `abort_callback`), а не просто помечает намерение.
+    func cancel() {
+        cancelFlag.withLock { $0 = true }
+    }
 
     /// q5_0 quantization — see the handoff report for the on-device
     /// comparison against the full-precision `ggml-large-v3-turbo.bin` that
@@ -248,6 +262,9 @@ final class NativeWhisper: @unchecked Sendable {
     /// closures so the pointers stay valid for its duration (mirrors the
     /// upstream `LibWhisper.swift` reference).
     private func transcribeLocked(samples: [Float], language: String, vadModelPath: String, onProgress: ((Int) -> Void)?) throws -> String {
+        // Флаг отмены живёт до следующего разбора: без сброса первая же
+        // отмена глушила бы все последующие транскрипции молча.
+        cancelFlag.withLock { $0 = false }
         guard let context else {
             throw TranscriptionError.modelLoadFailed
         }
@@ -277,6 +294,11 @@ final class NativeWhisper: @unchecked Sendable {
                 params.n_threads = Int32(min(8, ProcessInfo.processInfo.activeProcessorCount))
                 params.progress_callback = Self.progressTrampoline
                 params.progress_callback_user_data = Unmanaged.passUnretained(self).toOpaque()
+                // Без abort_callback `whisper_full` не прерывается ничем:
+                // `cancelAll()` мог только пометить намерение, а разбор
+                // часовой записи продолжался до конца.
+                params.abort_callback = Self.abortTrampoline
+                params.abort_callback_user_data = Unmanaged.passUnretained(self).toOpaque()
                 // See `vadModelURL`'s doc — always on, not conditional on
                 // anything about this particular recording.
                 params.vad = ProcessInfo.processInfo.environment["SYNCREC_VAD"] != "off"
@@ -320,6 +342,13 @@ final class NativeWhisper: @unchecked Sendable {
         whisper.currentProgressHandler?(min(100, max(0, Int(progress))))
     }
 
+    /// C-указатель, как и `progressTrampoline`. Возвращает true — «брось всё».
+    private static let abortTrampoline: ggml_abort_callback = { userData in
+        guard let userData else { return false }
+        let whisper = Unmanaged<NativeWhisper>.fromOpaque(userData).takeUnretainedValue()
+        return whisper.isCancelled
+    }
+
     // MARK: - Audio prep
 
     /// caf/m4a -> 16 kHz mono 16-bit WAV via the system's afconvert (present
@@ -329,13 +358,37 @@ final class NativeWhisper: @unchecked Sendable {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/afconvert")
         process.arguments = ["-f", "WAVE", "-d", "LEI16@16000", "-c", "1", input.path, output.path]
-        process.standardError = Pipe()
+
+        // stderr в /dev/null, а не в Pipe. Раньше здесь висел `Pipe()`,
+        // который никто не читал, а следом шёл блокирующий `waitUntilExit()`:
+        // стоило afconvert написать больше буфера пайпа (64 КиБ), и он вставал
+        // на write, а приложение — на wait, навсегда. Диагностику даёт код
+        // возврата, ради него держать пайп незачем.
+        process.standardError = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+
         try process.run()
-        process.waitUntilExit()
+
+        // Таймаут: конвертация часовой записи занимает секунды, всё что
+        // дольше пары минут — застрявший процесс, а не медленный диск.
+        let deadline = Date().addingTimeInterval(convertTimeout)
+        while process.isRunning, Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        if process.isRunning {
+            process.terminate()
+            Log.file("whisper", "afconvert не уложился в \(Int(convertTimeout)) с — прерван")
+            throw TranscriptionError.audioConversionFailed(status: -1)
+        }
+
         guard process.terminationStatus == 0, FileManager.default.fileExists(atPath: output.path) else {
             throw TranscriptionError.audioConversionFailed(status: process.terminationStatus)
         }
     }
+
+    /// Две минуты с запасом: 46-минутная запись конвертируется за единицы
+    /// секунд (замер на живых файлах).
+    private static let convertTimeout: TimeInterval = 120
 
     /// Reads a 16 kHz mono WAV into Float32 samples in [-1, 1] via
     /// `AVAudioFile` — its `processingFormat` is always Float32
