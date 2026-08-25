@@ -1,5 +1,6 @@
 import AudioToolbox
 import AVFoundation
+import CSyncRecException
 
 /// Captures microphone input via AVAudioEngine, pinned to a specific device
 /// (auto-selected call mic / built-in by default, or a user-chosen one),
@@ -20,6 +21,9 @@ final class MicCapture: @unchecked Sendable {
         /// The device answered with a zero audio format — typically a
         /// Bluetooth headset that hasn't finished switching into call mode.
         case deviceNotReady(String)
+        /// AVFoundation отказала Objective-C исключением (перехвачено, а не
+        /// уронило процесс) — обычно смена формата устройства на лету.
+        case tapRejected(String)
 
         var errorDescription: String? {
             switch self {
@@ -29,6 +33,7 @@ final class MicCapture: @unchecked Sendable {
             case .engineStartFailed(let error): return "Не удалось запустить аудио-движок: \(error.localizedDescription)"
             case .deviceNotReady(let name): return "Микрофон «\(name)» ещё не готов — подожди пару секунд и повтори"
             case .rebuildLimitReached: return "Микрофонный тракт нестабилен (лимит пересозданий исчерпан)"
+            case .tapRejected(let reason): return "Аудио-движок отклонил захват: \(reason)"
             }
         }
     }
@@ -100,11 +105,25 @@ final class MicCapture: @unchecked Sendable {
     /// Last-resort cleanup when stopAsync/startAsync times out (work queue
     /// wedged inside a stuck engine.start()): closes the writer so finalize
     /// can proceed with whatever was written. The wedged engine, if it ever
-    /// unwedges, writes into a closed writer — a guarded no-op — and the
-    /// thread is deliberately sacrificed.
+    /// unwedges, writes into a closed writer — a guarded no-op.
     func forceDetachWriter() {
         isRunning = false
         writer?.close() // CAFWriter is internally locked
+
+        // Уборка ставится в очередь, а не делается здесь. Причина: сюда
+        // приходят с главного потока, а очередь заклинена внутри HAL —
+        // `engine.stop()` отсюда рискует заклинить и вызывающий поток тоже.
+        // Если очередь когда-нибудь разгребётся, движок остановится там.
+        //
+        // Без этого движок оставался жить до конца процесса: `teardown()`
+        // начинается с `guard isRunning`, а мы его только что сбросили, так
+        // что ни removeTap, ни engine.stop, ни снятие наблюдателя не
+        // случались уже никогда.
+        workQueue.async { [self] in
+            removeConfigurationObserver()
+            engine.inputNode.removeTap(onBus: 0)
+            engine.stop()
+        }
     }
 
     // MARK: - Work-queue internals
@@ -115,8 +134,11 @@ final class MicCapture: @unchecked Sendable {
         removeConfigurationObserver()
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
+        // Закрываем, но ссылку НЕ обнуляем: `writer` читается из аудио-потока,
+        // и обнуление ссылки — гонка, пусть и в узком окне после removeTap.
+        // Закрытый CAFWriter уже безопасен — write() по нему штатный no-op, а
+        // сама ссылка переприсвоится на следующем старте.
         writer?.close()
-        writer = nil
     }
 
     /// nil preferredDeviceUID (Settings "Авто") или пропавший UID (устройство
@@ -157,43 +179,61 @@ final class MicCapture: @unchecked Sendable {
 
     private func attachEngine() throws {
         let device = try resolveDevice()
-        // Which mic was actually chosen, in the shared log: "mic start ok"
-        // followed by no audio says nothing about whether we opened the
-        // built-in mic or a Bluetooth headset, and those fail differently —
-        // the headset just takes seconds to wake up.
-        Log.file("mic", "устройство: \(CoreAudioUtils.deviceName(device.id) ?? "неизвестно")")
+        let deviceName = CoreAudioUtils.deviceName(device.id) ?? device.uid
         try bindInputDevice(device.id)
 
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
 
-        // A device that isn't ready yet reports a zero format, and
-        // `installTap` answers that with an Objective-C exception — which
-        // Swift cannot catch, so the process is killed outright. Crashed live
-        // 17.08 on a Bluetooth headset already held by the call app: the mic
-        // resolved, binding succeeded, and the tap install aborted the app
-        // mid-call, right after the person pressed record.
-        //
-        // Checked rather than caught on purpose: there is no way to catch it
-        // from Swift, so the only defence is not to ask for the impossible.
+        // A device that isn't ready yet reports a zero format, and `installTap`
+        // answers that with an Objective-C exception. Crashed live 17.08 on a
+        // Bluetooth headset already held by the call app.
         guard format.sampleRate > 0, format.channelCount > 0 else {
             Log.file("mic", "устройство не готово (формат \(format.sampleRate) Гц, \(format.channelCount) кан.) — старт отменён")
-            throw CaptureError.deviceNotReady(CoreAudioUtils.deviceName(device.id) ?? device.uid)
+            throw CaptureError.deviceNotReady(deviceName)
         }
 
-        input.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buffer, _ in
-            self?.handleBuffer(buffer)
+        // format: nil, а не прочитанный выше `format`, — сознательно.
+        // Проверка выше закрыла только нулевой формат; настоящей причиной
+        // трёх крашей 24-25.08 была ГОНКА: AirPods переключаются между A2DP и
+        // HFP ровно в момент старта звонка, и формат узла успевает смениться
+        // между чтением и установкой тапа. С nil движок берёт свой формат
+        // сам, атомарно, и рассинхронизировать нечего. Резампler смену
+        // формата на лету уже переваривает — ради этого он и писался
+        // (StreamResampler: converter пересоздаётся при новом входном формате).
+        //
+        // Поверх — перехват NSException: Swift их не ловит, а AVFoundation
+        // бросает не только отсюда. Без него исключение уходит в
+        // std::terminate и убивает процесс вместе с недописанной встречей.
+        if let error = SyncRecCatchException({
+            input.installTap(onBus: 0, bufferSize: 4096, format: nil) { [weak self] buffer, _ in
+                self?.handleBuffer(buffer)
+            }
+        }) {
+            Log.file("mic", "installTap отклонён: \(error.localizedDescription)")
+            throw CaptureError.tapRejected(error.localizedDescription)
         }
 
         engine.prepare()
-        do {
-            try engine.start()
-        } catch {
+        var startError: Error?
+        if let exception = SyncRecCatchException({
+            do { try self.engine.start() } catch { startError = error }
+        }) {
             input.removeTap(onBus: 0)
-            throw CaptureError.engineStartFailed(error)
+            Log.file("mic", "engine.start отклонён: \(exception.localizedDescription)")
+            throw CaptureError.tapRejected(exception.localizedDescription)
+        }
+        if let startError {
+            input.removeTap(onBus: 0)
+            throw CaptureError.engineStartFailed(startError)
         }
 
-        onDeviceResolved?(CoreAudioUtils.deviceName(device.id) ?? device.uid)
+        // Логируем ПОСЛЕ установки тапа, а не до: Log.file открывает и
+        // закрывает файловый дескриптор, и раньше этот вызов стоял ровно
+        // между чтением формата и installTap — то есть сам растягивал окно
+        // гонки, из-за которой приложение и падало.
+        Log.file("mic", "устройство: \(deviceName)")
+        onDeviceResolved?(deviceName)
     }
 
     private func handleBuffer(_ buffer: AVAudioPCMBuffer) {
