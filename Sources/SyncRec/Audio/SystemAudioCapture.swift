@@ -1,5 +1,6 @@
 import AudioToolbox
 import AVFoundation
+import os
 import CoreAudio
 
 /// Captures all system audio output via a Core Audio process tap into a
@@ -60,6 +61,23 @@ final class SystemAudioCapture: @unchecked Sendable {
     // `attemptProducedBuffer` resets on every start()/rebuild() attempt and
     // drives the watchdog, independent of whether an earlier attempt ever
     // succeeded.
+    /// Момент последнего буфера от IOProc. Единственный надёжный признак
+    /// живого тапа: пока он жив, буферы идут ~10 раз в секунду ВНЕ
+    /// зависимости от того, звучит ли что-нибудь — молчащий Discord отдаёт
+    /// цифровые нули, но отдаёт их исправно. Мёртвый тап перестаёт вызывать
+    /// IOProc вовсе, и отличить одно от другого по содержимому сэмплов
+    /// нельзя в принципе (чем и объяснялись 383 ложные тревоги за 11 дней).
+    ///
+    /// `OSAllocatedUnfairLock` вместо NSLock: сюда пишут из аудио-потока.
+    private let lastBufferClock = OSAllocatedUnfairLock<Date?>(initialState: nil)
+
+    /// Сколько прошло с последнего буфера; nil — тап ещё ничего не отдавал.
+    var secondsSinceLastBuffer: TimeInterval? {
+        lastBufferClock.withLock { last in
+            last.map { Date().timeIntervalSince($0) }
+        }
+    }
+
     private var everReportedFirstBuffer = false
     private var attemptProducedBuffer = false
     private var watchdogFired = false
@@ -156,6 +174,7 @@ final class SystemAudioCapture: @unchecked Sendable {
         teardownAudioObjects()
         attemptProducedBuffer = false
         watchdogFired = false
+        lastBufferClock.withLock { $0 = nil }
         // If the original start() failed, it closed the writer on its way
         // out — recreate it here so a successful rebuild actually writes
         // audio again, and mark the capture running so a later stop() tears
@@ -163,17 +182,29 @@ final class SystemAudioCapture: @unchecked Sendable {
         if writer == nil, let fileURL {
             writer = try CAFWriter(url: fileURL)
         }
-        try setupTapAndAggregate()
-        try installIOProcAndStart()
+        // Откат при частичном отказе — как в startLocked. Без него тап,
+        // созданный до падения на агрегате, оставался жить: stopLocked
+        // выходил по `guard isRunning`, а isRunning здесь ещё false.
+        do {
+            try setupTapAndAggregate()
+            try installIOProcAndStart()
+        } catch {
+            teardownAudioObjects()
+            throw error
+        }
         isRunning = true
     }
 
     private func stopLocked() {
-        guard isRunning else { return }
+        // teardown БЕЗ guard на isRunning: после неудачной пересборки флаг
+        // остаётся false, а тап и агрегат вполне могут быть созданы — раньше
+        // они в этом случае переживали остановку записи и висели до конца
+        // процесса.
         isRunning = false
         teardownAudioObjects()
         writer?.close()
         writer = nil
+        lastBufferClock.withLock { $0 = nil }
     }
 
     // MARK: - Setup
@@ -331,6 +362,7 @@ final class SystemAudioCapture: @unchecked Sendable {
         }
 
         attemptProducedBuffer = true
+        lastBufferClock.withLock { $0 = Date() }
         if !everReportedFirstBuffer {
             everReportedFirstBuffer = true
             onFirstBuffer?(Date())
@@ -350,17 +382,31 @@ final class SystemAudioCapture: @unchecked Sendable {
     private func teardownAudioObjects() {
         if #available(macOS 14.4, *) {
             if let ioProcID {
-                AudioDeviceStop(aggregateID, ioProcID)
-                AudioDeviceDestroyIOProcID(aggregateID, ioProcID)
+                let stopStatus = AudioDeviceStop(aggregateID, ioProcID)
+                let destroyStatus = AudioDeviceDestroyIOProcID(aggregateID, ioProcID)
+                if stopStatus != noErr || destroyStatus != noErr {
+                    Log.file("system", "IOProc: stop=\(stopStatus) destroy=\(destroyStatus)")
+                }
                 self.ioProcID = nil
             }
+            // ID обнуляется только при успешном destroy: раньше он затирался
+            // безусловно, и повторить неудавшееся разрушение было уже нечем —
+            // объект утекал молча.
             if aggregateID != kAudioObjectUnknown {
-                AudioHardwareDestroyAggregateDevice(aggregateID)
-                aggregateID = AudioObjectID(kAudioObjectUnknown)
+                let status = AudioHardwareDestroyAggregateDevice(aggregateID)
+                if status == noErr {
+                    aggregateID = AudioObjectID(kAudioObjectUnknown)
+                } else {
+                    Log.file("system", "не удалось разрушить агрегат: \(status)")
+                }
             }
             if tapID != kAudioObjectUnknown {
-                AudioHardwareDestroyProcessTap(tapID)
-                tapID = AudioObjectID(kAudioObjectUnknown)
+                let status = AudioHardwareDestroyProcessTap(tapID)
+                if status == noErr {
+                    tapID = AudioObjectID(kAudioObjectUnknown)
+                } else {
+                    Log.file("system", "не удалось разрушить тап: \(status)")
+                }
             }
         }
     }

@@ -4,6 +4,11 @@ import AVFoundation
 /// channel. UI-only signal — a muted call and a broken tap look identical
 /// from the sample values alone, so this never triggers a rebuild by itself,
 /// it just powers the "тишина?" hint in the menu bar.
+///
+/// Обрыв тапа ищется отдельно и по другому признаку — по отсутствию буферов
+/// (`SystemAudioCapture.secondsSinceLastBuffer`). Разбор живой записи 25.08:
+/// ровные нули занимают 84% канала собеседников и означают ровно то, что
+/// собеседник молчит, пока говоришь ты.
 final class SilenceDetector: @unchecked Sendable {
     private let lock = NSLock()
     private var silentFrameCount: Int = 0
@@ -34,6 +39,10 @@ final class SilenceDetector: @unchecked Sendable {
 
         lock.lock()
         lastSampleRate = buffer.format.sampleRate
+        // Длительность снимается ДО обнуления счётчика: раньше `elapsed`
+        // считался уже после `silentFrameCount = 0`, и в лог одиннадцать дней
+        // подряд уходило «вернулся после 0 с тишины» — 376 раз, всегда ноль.
+        let elapsed = Double(silentFrameCount) / lastSampleRate
         if isSilent {
             silentFrameCount += frameLength
         } else {
@@ -44,21 +53,20 @@ final class SilenceDetector: @unchecked Sendable {
         suspected = seconds >= thresholdSeconds
         let crossed = suspected && !wasSuspected
         let recovered = !suspected && wasSuspected
-        let elapsed = seconds
         lock.unlock()
 
-        // Logged, not just surfaced in the menu bar. A tap that dies mid-call
-        // is invisible: the recording keeps going, the file keeps growing, and
-        // the only sign is a hint on an icon nobody looks at while talking.
-        // Seen live 17.08 — the system channel went to exact zeros at minute 8
-        // of a 16-minute call and nothing was written down, so afterwards
-        // there was no way to tell whether the call had been muted or the
-        // capture had broken.
+        // В лог НЕ пишем: это штатное состояние разговора, а не событие.
+        // Прежние две строки на каждый эпизод давали 759 записей за 11 дней —
+        // треть всего журнала, в которой тонули настоящие ошибки. Обрыв тапа
+        // теперь логируется там, где он и определяется, — по отсутствию
+        // буферов. Обратные вызовы оставлены для подсказки в интерфейсе.
+        //
+        // `elapsed` пригодится тому, кто захочет показать длительность
+        // молчания; сейчас его читает только этот вызов.
+        _ = elapsed
         if crossed {
-            Log.file("system", "тишина в системном канале — тап мог умереть")
             onSilenceStarted?()
         } else if recovered {
-            Log.file("system", "системный звук вернулся после \(Int(elapsed)) с тишины")
             onSilenceEnded?()
         }
     }

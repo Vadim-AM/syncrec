@@ -101,12 +101,10 @@ final class RecordingController {
     private let micLevelBox = LevelMeter()
     /// Когда микрофон последний раз слышал что-то громче фона — единственный
     /// доступный признак, отличающий «все молчат» от «системный канал умер».
-    private var lastMicSoundAt: Date?
     /// С какого момента системный канал отдаёт цифровой ноль. Нужен второму
     /// порогу: первый (человек говорит, а с той стороны ноль) ловит обрыв
     /// быстро, но молчит, когда человек слушает — а слушает он половину
     /// разговора.
-    private var systemSilentSince: Date?
     /// Уведомление о неподнимающемся канале — один раз за сессию записи.
     private var notifiedAboutSilence = false
     /// Когда последний раз пересобирали системный захват. Проверка тишины
@@ -137,7 +135,6 @@ final class RecordingController {
         phase = .starting
         lastError = nil
         isSuspectedSilent = false
-        systemSilentSince = nil
         systemSilenceRebuilds = 0
         notifiedAboutSilence = false
         lastSystemRebuildAt = nil
@@ -149,6 +146,9 @@ final class RecordingController {
         let micPermission = await ensureMicPermission()
         Log.file("controller", "mic permission: \(micPermission)")
         guard micPermission else {
+            // `ensureMicPermission` уже положил сюда подсказку из
+            // PermissionsManager — она точнее любой самодельной строки.
+            notifier.notifyStartFailed(reason: lastError ?? "Нет доступа к микрофону")
             phase = .idle
             enableSuddenTermination()
             return
@@ -157,6 +157,8 @@ final class RecordingController {
         notifier.requestAuthorizationIfNeeded()
 
         guard let folder = createSessionFolder() else {
+            lastError = "Не удалось создать папку для записи"
+            notifier.notifyStartFailed(reason: lastError ?? "")
             phase = .idle
             enableSuddenTermination()
             return
@@ -445,8 +447,21 @@ final class RecordingController {
         }
     }
 
+    /// Сообщить о недособранных сессиях, найденных при запуске.
+    /// Уведомитель приватный, а звать его надо из AppDelegate — отсюда
+    /// проброс вместо публикации самого `notifier`.
+    func reportOrphanedSessions(count: Int, folder: URL) {
+        notifier.notifyOrphanedSessions(count: count, folder: folder)
+    }
+
     private func teardownFailedStart() async {
         Log.file("controller", "teardownFailedStart")
+        // Единая точка для всех поздних отказов старта (мик не поднялся, мик
+        // не отдал буфер, вотчдог фазы) — отсюда и уведомление, чтобы отказ
+        // не оставался только в закрытой панели.
+        if let lastError {
+            notifier.notifyStartFailed(reason: lastError)
+        }
         await stopCaptures()
         if let sessionFolder {
             try? FileManager.default.removeItem(at: sessionFolder)
@@ -479,11 +494,14 @@ final class RecordingController {
             Task { @MainActor in self?.micFirstBufferAt = date }
         }
         micCapture.onLevel = { [weak self] level in
+            // Вызывается из аудио-потока на каждый буфер, поэтому здесь ровно
+            // одна дешёвая операция под своим локом. Раньше рядом стояло
+            // `Task { @MainActor in lastMicSoundAt = Date() }` для каждого
+            // буфера громче −45 dBFS — дюжина аллокаций в секунду прямо в
+            // real-time потоке. Значение это питало единственную проверку
+            // «человек говорит, а канал молчит», которой больше нет: обрыв
+            // тапа определяется по отсутствию буферов, а не по громкости.
             self?.micLevelBox.setLevel(level)
-            // -45 dBFS: заметно выше шума комнаты, ниже обычной речи.
-            if level > 0.006 {
-                Task { @MainActor in self?.lastMicSoundAt = Date() }
-            }
         }
         micCapture.onFailure = { [weak self] error in
             Task { @MainActor in self?.handleMicFailure(error) }
@@ -504,27 +522,15 @@ final class RecordingController {
         systemCapture.onFailure = { [weak self] error in
             Task { @MainActor in self?.handleSystemFailure(error) }
         }
-        systemCapture.onSilenceStarted = { [weak self] in
-            Task { @MainActor in self?.handleSystemSilence() }
-        }
-        systemCapture.onSilenceEnded = { [weak self] in
-            Task { @MainActor in
-                self?.systemSilentSince = nil
-                self?.systemSilenceRebuilds = 0
-                // `notifiedAboutSilence` НЕ сбрасывается: он живёт до конца
-                // сессии записи. Сброс здесь означал бы новое уведомление на
-                // каждый эпизод тишины, а сказать «собеседников не слышно»
-                // осмысленно один раз за созвон — дальше человек уже знает.
-            }
-        }
+        // Цифровая тишина в канале — это ПОДСКАЗКА в интерфейсе, и только.
+        // Пересборку она больше не запускает: разбор живых записей показал,
+        // что ровные нули там 84% времени и это норма — Discord отдаёт
+        // цифровой ноль, пока говорит хозяин машины. Признак обрыва теперь
+        // другой, см. `evaluateSystemHealth()`.
+        systemCapture.onSilenceStarted = nil
+        systemCapture.onSilenceEnded = nil
     }
 
-    /// The system channel went quiet for longer than the detector's threshold.
-    ///
-    /// Only notifies while actually recording — silence between calls is the
-    /// normal state and warning about it would train the person to dismiss
-    /// this notification, which is the one that matters. No automatic rebuild
-    /// here on purpose: from the samples alone a muted call and a dead tap are
     /// Молчащий системный канал чинится, а не просто показывается.
     ///
     /// Записывать оба источника — то, ради чего это приложение и сделано,
@@ -533,55 +539,52 @@ final class RecordingController {
     /// шестнадцатиминутного созвона, запись продолжалась, файл рос, и половина
     /// разговора превратилась в монолог — обнаружено уже по транскрипту.
     ///
-    /// Различить мьют и обрыв по сэмплам нельзя, поэтому решают два признака:
+    /// Признак обрыва — НЕ содержимое сэмплов. Разбор записи 25.08 показал,
+    /// что в канале собеседников 84% ровных нулей, и это совершенно нормально:
+    /// пока говоришь ты, с той стороны идёт цифровая тишина. Прежняя логика
+    /// читала её как смерть тапа и за 11 дней дала 383 тревоги и 124
+    /// пересборки на 25 записей — при том что 259 раз звук возвращался сам,
+    /// без всякого вмешательства, а после трёх пересборок подряд приходил
+    /// ещё через полминуты, то есть не благодаря им.
     ///
-    /// 1. Человек говорит, а с той стороны ноль — собеседники не молчат
-    ///    столько, сколько говоришь ты. Чиним сразу.
-    /// 2. Ноль держится дольше минуты в любом случае — столько тишины в живом
-    ///    разговоре не бывает, даже когда все слушают: работающий тап отдаёт
-    ///    хоть какой-то фон.
+    /// Живой тап шлёт буферы примерно десять раз в секунду ВНЕ зависимости от
+    /// того, звучит ли что-нибудь. Мёртвый перестаёт вызывать IOProc вовсе.
+    /// Вот это и проверяем — признак однозначный, ложных срабатываний у него
+    /// нет по построению.
     ///
-    /// Пересборка ограничена тремя попытками за сессию: если звука правда нет
-    /// (созвон на паузе, все замьютились), бесконечно дёргать захват незачем.
-    private func handleSystemSilence(notify: Bool = true) {
-        guard phase == .recording else { return }
+    /// Пересборка ограничена тремя попытками за сессию: если тап не
+    /// поднимается, бесконечно дёргать захват незачем.
+    private func evaluateSystemHealth() {
+        guard phase == .recording, systemAlive else { return }
+        // nil — тап ещё не отдал ни одного буфера; этот случай закрыт
+        /// собственным watchdog'ом захвата на старте, здесь он не наш.
+        guard let sinceLastBuffer = systemCapture.secondsSinceLastBuffer else { return }
+        guard sinceLastBuffer > Self.deadTapThreshold else { return }
+
         let now = Date()
-        systemSilentSince = systemSilentSince ?? now
-
-        let speakingRecently = lastMicSoundAt.map { now.timeIntervalSince($0) < 30 } ?? false
-        let silentFor = now.timeIntervalSince(systemSilentSince ?? now)
-        // Пороги в секундах, а не «сразу»: пока говоришь ты, собеседники
-        // молчат — это самая обычная половина разговора, и живьём 18.08 она
-        // давала ложную тревогу каждые пару минут. Тридцати секунд монолога
-        // хватает с запасом, а мёртвый тап 17.08 молчал восемь минут и в
-        // любой из этих порогов попадает.
-        let looksBroken = (speakingRecently && silentFor > 30) || silentFor > 90
-
-        guard looksBroken else { return }
-
         // Пересборки не чаще раза в 15 секунд: тап поднимается не мгновенно,
-        // и три попытки, выпущенные подряд за треть секунды, проверяют не
-        // канал, а скорость таймера. Каждая из них к тому же рвёт запись.
+        // и попытки, выпущенные подряд, проверяют не канал, а скорость
+        // таймера. Каждая из них к тому же рвёт запись.
         if let last = lastSystemRebuildAt, now.timeIntervalSince(last) < 15 { return }
-
         guard systemSilenceRebuilds < 3 else { return }
+
         systemSilenceRebuilds += 1
         lastSystemRebuildAt = now
-        let reason = speakingRecently ? "микрофон слышит, канал молчит \(Int(silentFor)) с" : "тишина \(Int(silentFor)) с"
-        Log.file("system", "тишина в системном канале (\(reason)) — пересобираю захват, попытка \(systemSilenceRebuilds)")
+        Log.file("system", "тап молчит \(Int(sinceLastBuffer)) с (буферов нет) — пересобираю захват, попытка \(systemSilenceRebuilds)")
         scheduleSystemRebuild()
 
         // Говорим человеку только когда сами не справились: две пересборки
         // подряд означают, что канал не поднимается и запись идёт без
         // собеседников — вот это стоит его внимания посреди разговора.
-        // `notify: false` приходит с таймера уровней и означает «проверь, но
-        // не дёргай»: раньше этот параметр объявляли и не читали, поэтому
-        // каждый эпизод тишины кончался пушем.
-        if notify, systemSilenceRebuilds >= 2, !notifiedAboutSilence {
+        if systemSilenceRebuilds >= 2, !notifiedAboutSilence {
             notifiedAboutSilence = true
             notifier.notifySystemAudioSilent()
         }
     }
+
+    /// Пять секунд — это полсотни пропущенных буферов подряд. Живой тап такой
+    /// паузы не делает даже на переключении устройства вывода.
+    private static let deadTapThreshold: TimeInterval = 5
 
     private func wireTranscriber() {
         transcriber.onStateChange = { [weak self] status in
@@ -794,13 +797,9 @@ final class RecordingController {
         systemLevel = systemLevelBox.currentLevel
         isSuspectedSilent = systemCapture.isSuspectedSilent
 
-        // Сигнал о тишине приходит один раз — в момент, когда она началась.
-        // Одного раза мало: признаки обрыва появляются позже (человек начал
-        // говорить в ответ на пустоту; тишина перевалила за минуту), и без
-        // повторной проверки второй порог не сработал бы никогда.
-        if isSuspectedSilent, phase == .recording {
-            handleSystemSilence(notify: false)
-        }
+        // Проверяем здоровье тапа на каждом тике: признак — отсутствие
+        // буферов, а оно наступает молча, без всякого события.
+        evaluateSystemHealth()
     }
 
     // MARK: - Sudden termination
