@@ -126,10 +126,37 @@ final class SettingsStore {
             options: [.skipsHiddenFiles]
         )) ?? []
 
-        return contents
-            .filter { $0.pathExtension == "txt" }
+        let txts = contents.filter { $0.pathExtension == "txt" }
+
+        // Заодно подчищаем реестр: он не чистился никогда, и к моменту
+        // ревью 7 из 16 записей указывали на транскрипты, которых на диске
+        // давно нет. Держать их незачем — имена уникальны по времени, второй
+        // раз такое не появится.
+        let alive = Set(txts.map { $0.deletingPathExtension().lastPathComponent })
+        let stale = processedTranscripts.subtracting(alive)
+        if !stale.isEmpty {
+            processedTranscripts.subtract(stale)
+        }
+
+        return txts
             .filter { !processedTranscripts.contains($0.deletingPathExtension().lastPathComponent) }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
+    }
+
+    /// Заполняется, если ⌥⌘R не удалось зарегистрировать (обычно её занял
+    /// кто-то другой). Живёт здесь, а не в контроллере, потому что показывает
+    /// её окно настроек — оно контроллера не видит. Не персистится: состояние
+    /// текущего запуска.
+    var hotkeyError: String?
+
+    /// Корень Obsidian-волта. Переопределяется тем же `SYNCPACK_VAULT`, что
+    /// читает скрипт сборки, — раньше путь был захардкожен в двух местах и
+    /// расходился между приложением и скриптом.
+    var vaultRoot: URL {
+        if let override = ProcessInfo.processInfo.environment["SYNCPACK_VAULT"], !override.isEmpty {
+            return URL(fileURLWithPath: override)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/Vault")
     }
 
     /// Значение для переменной окружения скрипта сборки.

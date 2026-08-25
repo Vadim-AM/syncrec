@@ -102,6 +102,34 @@ struct SettingsView: View {
                     .font(.caption)
             }
 
+            // Дубль тумблеров из панели меню — там они видны только когда
+            // есть свежий транскрипт, и состояние «заметки выключены»
+            // обнаружить было негде. Живьём это стоило недели: `packNote`
+            // стоял в нуле, пакеты уходили одним HTML, волт не наполнялся, и
+            // заметил это только разбор журнала.
+            Section {
+                Toggle("Заметка в волт", isOn: Binding(
+                    get: { settings.packNote },
+                    set: { settings.packNote = $0 }
+                ))
+                Toggle("HTML-пакет на Desktop", isOn: Binding(
+                    get: { settings.packHtml },
+                    set: { settings.packHtml = $0 }
+                ))
+                Toggle("Блок ТЗ", isOn: Binding(
+                    get: { settings.packSpec },
+                    set: { settings.packSpec = $0 }
+                ))
+            } header: {
+                Text("Разбор встречи")
+            } footer: {
+                Text(settings.packArtifactsValue.isEmpty
+                     ? "Ничего не выбрано — кнопка сборки пакета работать не будет"
+                     : "Собирается: \(settings.packArtifactsValue.replacingOccurrences(of: ",", with: " · "))")
+                    .font(.caption)
+                    .foregroundStyle(settings.packArtifactsValue.isEmpty ? .red : .secondary)
+            }
+
             Section {
                 Toggle("Запускать при входе в систему", isOn: Binding(
                     get: { launchAtLoginEnabled },
@@ -117,6 +145,11 @@ struct SettingsView: View {
                     get: { settings.hotkeyEnabled },
                     set: { settings.hotkeyEnabled = $0 }
                 ))
+                if let hotkeyError = settings.hotkeyError {
+                    Text(hotkeyError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
             } header: {
                 Text("Система")
             } footer: {

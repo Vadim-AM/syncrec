@@ -179,7 +179,7 @@ struct MenuBarView: View {
 
                 if controller.pendingTranscriptCount > 0 {
                     MenuRow(
-                        title: "Разобрать накопившееся · \(controller.pendingTranscriptCount)",
+                        title: "Разобрать накопившееся локально · \(controller.pendingTranscriptCount)",
                         systemImage: "square.stack.3d.up"
                     ) {
                         guard !controller.isBuildingPacks else { return }
@@ -261,7 +261,21 @@ struct MenuBarView: View {
         switch controller.packState {
         case .none: packMark = "—"
         case .building: packMark = "…"
-        case .done: packMark = "✓"
+        // Состав, а не голая галочка: «Пакет ✓» одинаково ставился и за
+        // полный пакет, и за один HTML без заметки — отличить собранное от
+        // недособранного было нельзя.
+        case .done:
+            let parts = controller.settings.packArtifactsValue
+                .split(separator: ",")
+                .map { part -> String in
+                    switch part {
+                    case "note": return "заметка"
+                    case "html": return "HTML"
+                    case "spec": return "ТЗ"
+                    default: return String(part)
+                    }
+                }
+            packMark = parts.isEmpty ? "✓" : "✓ (\(parts.joined(separator: " · ")))"
         case .failed: packMark = "✗"
         }
 
@@ -394,10 +408,7 @@ struct MenuBarView: View {
         .frame(maxWidth: .infinity, alignment: .center)
     }
 
-    private var formattedElapsed: String {
-        let total = Int(controller.elapsed)
-        return String(format: "%02d:%02d", total / 60, total % 60)
-    }
+    private var formattedElapsed: String { controller.elapsed.asElapsedClock }
 }
 
 /// Flat, full-width row styled like a native menu item: quiet by default,
