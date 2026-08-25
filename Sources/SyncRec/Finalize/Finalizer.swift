@@ -115,10 +115,16 @@ enum Finalizer {
                 throw FinalizerError.bufferAllocationFailed
             }
             outBuf.frameLength = thisChunk
-            if let outData = outBuf.floatChannelData, let micData = micBuf.floatChannelData, let sysData = sysBuf.floatChannelData {
-                outData[0].update(from: micData[0], count: Int(thisChunk))
-                outData[1].update(from: sysData[0], count: Int(thisChunk))
+            // Раньше это был `if let`: не получив хоть один из указателей, код
+            // всё равно писал буфер в файл — с выставленной длиной и
+            // неинициализированной памятью, то есть шумом вместо звука.
+            guard let outData = outBuf.floatChannelData,
+                  let micData = micBuf.floatChannelData,
+                  let sysData = sysBuf.floatChannelData else {
+                throw FinalizerError.bufferAllocationFailed
             }
+            outData[0].update(from: micData[0], count: Int(thisChunk))
+            outData[1].update(from: sysData[0], count: Int(thisChunk))
             try outFile.write(from: outBuf)
             framesWritten += AVAudioFramePosition(thisChunk)
         }

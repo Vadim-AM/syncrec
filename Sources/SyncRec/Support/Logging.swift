@@ -32,6 +32,22 @@ enum Log {
         return formatter
     }()
 
+    /// Максимальный размер журнала. Держать его вечнорастущим незачем: это
+    /// трассировка последних сессий, а не архив.
+    private static let maxLogBytes: UInt64 = 4 * 1024 * 1024
+
+    /// Один предыдущий файл сохраняется (`syncrec.log.1`) — расследовать
+    /// вчерашний сбой по обрезанному журналу невозможно.
+    private static func rotateIfNeeded() {
+        let fm = FileManager.default
+        guard let size = (try? fm.attributesOfItem(atPath: fileURL.path))?[.size] as? UInt64,
+              size > maxLogBytes else { return }
+        let previous = fileURL.deletingLastPathComponent().appendingPathComponent("syncrec.log.1")
+        try? fm.removeItem(at: previous)
+        try? fm.moveItem(at: fileURL, to: previous)
+        fm.createFile(atPath: fileURL.path, contents: nil)
+    }
+
     /// Appends one line to the trace file (and echoes to os_log). Never
     /// throws, never blocks meaningfully — safe from any thread.
     static func file(_ category: String, _ message: String) {
@@ -43,6 +59,7 @@ enum Log {
         if !FileManager.default.fileExists(atPath: fileURL.path) {
             FileManager.default.createFile(atPath: fileURL.path, contents: nil)
         }
+        rotateIfNeeded()
         if let handle = try? FileHandle(forWritingTo: fileURL) {
             defer { try? handle.close() }
             _ = try? handle.seekToEnd()

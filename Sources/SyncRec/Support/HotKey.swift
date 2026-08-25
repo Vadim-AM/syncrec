@@ -14,14 +14,31 @@ final class HotKeyManager {
     /// Called on the Carbon event thread — callers hop to MainActor themselves.
     var handler: (() -> Void)?
 
+    /// Успешна ли последняя регистрация. Комбинацию мог занять кто-то другой,
+    /// и раньше это оставалось тайной: коды возврата не проверялись, тумблер
+    /// в настройках показывал «включено», а хоткей молча не работал.
+    private(set) var lastRegistrationError: String?
+
     func register() {
         guard hotKeyRef == nil else { return }
+        lastRegistrationError = nil
 
         var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
-        InstallEventHandler(GetEventDispatcherTarget(), hotKeyEventHandler, 1, &eventType, selfPtr, &eventHandlerRef)
+        if eventHandlerRef == nil {
+            // Только если обработчика ещё нет: повторный вызов затирал
+            // `eventHandlerRef`, и предыдущий обработчик утекал навсегда.
+            let installStatus = InstallEventHandler(
+                GetEventDispatcherTarget(), hotKeyEventHandler, 1, &eventType, selfPtr, &eventHandlerRef
+            )
+            guard installStatus == noErr else {
+                lastRegistrationError = "не удалось поставить обработчик событий (\(installStatus))"
+                Log.file("hotkey", lastRegistrationError ?? "")
+                return
+            }
+        }
 
-        RegisterEventHotKey(
+        let status = RegisterEventHotKey(
             UInt32(kVK_ANSI_R),
             UInt32(cmdKey | optionKey),
             Self.hotKeyID,
@@ -29,6 +46,13 @@ final class HotKeyManager {
             0,
             &hotKeyRef
         )
+        if status != noErr {
+            hotKeyRef = nil
+            lastRegistrationError = status == OSStatus(eventHotKeyExistsErr)
+                ? "⌥⌘R уже занята другим приложением"
+                : "не удалось зарегистрировать ⌥⌘R (\(status))"
+            Log.file("hotkey", lastRegistrationError ?? "")
+        }
     }
 
     func unregister() {

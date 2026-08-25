@@ -65,11 +65,17 @@ final class PackBuilder: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self else { return }
             self.pending.removeAll()
-            self.batchTotal = 0
-            self.batchDone = 0
+            // Счётчики обнуляет `finishJob`, который всё равно отработает по
+            // `terminationHandler` убитого процесса. Обнулять их здесь значило
+            // получить `batchDone = 1` при `batchTotal = 0` и уведомление об
+            // итогах пачки с несогласованными числами.
+            self.isCancelled = true
             self.currentProcess?.terminate()
         }
     }
+
+    /// Пачку отменили — итоговое уведомление не нужно.
+    private var isCancelled = false
 
     // MARK: - Queue (runs on `queue`)
 
@@ -83,6 +89,14 @@ final class PackBuilder: @unchecked Sendable {
     /// следующее. Пока очередь не опустела, `onStateChange(false)` не шлём —
     /// для человека это одна операция, а не семь мигающих подряд.
     private func finishJob() {
+        if isCancelled {
+            pending.removeAll()
+            batchTotal = 0
+            batchDone = 0
+            isCancelled = false
+            onStateChange?(false)
+            return
+        }
         batchDone += 1
         if batchTotal > 1 {
             onBatchProgress?(batchDone, batchTotal)
