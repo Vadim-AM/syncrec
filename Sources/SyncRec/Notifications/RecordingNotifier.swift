@@ -97,6 +97,36 @@ final class RecordingNotifier: @unchecked Sendable {
         deliver(content: content, fallbackBody: body, fallbackURL: nil)
     }
 
+    /// Старт записи не состоялся.
+    ///
+    /// Раньше об этом не сообщалось вообще: причина оседала в
+    /// `controller.lastError`, то есть в панели, которую надо открыть кликом.
+    /// За 11 дней журнала таких отказов было 9 из 34 стартов, и в режиме
+    /// автодетекта — когда запись начинается сама, а панель никто не
+    /// открывает — человек узнавал о них только по отсутствию файла.
+    func notifyStartFailed(reason: String) {
+        let content = UNMutableNotificationContent()
+        content.title = "SyncRec — запись не началась"
+        content.body = reason
+        content.sound = .default
+
+        deliver(content: content, fallbackBody: reason, fallbackURL: nil)
+    }
+
+    /// Найдены недособранные сессии от прошлого запуска.
+    func notifyOrphanedSessions(count: Int, folder: URL) {
+        let body = count == 1
+            ? "Осталась незавершённая запись от прошлого запуска — исходники целы"
+            : "Осталось незавершённых записей: \(count) — исходники целы"
+
+        let content = UNMutableNotificationContent()
+        content.title = "SyncRec"
+        content.body = body
+        content.userInfo = ["folder": folder.path]
+
+        deliver(content: content, fallbackBody: body, fallbackURL: folder)
+    }
+
     func notifyCallDetected(appName: String?) {
         let body = appName.map { "Похоже, идёт звонок в \($0) — записать?" } ?? "Похоже, идёт звонок — записать?"
 
@@ -236,7 +266,7 @@ final class RecordingNotifier: @unchecked Sendable {
     private func deliver(content: UNMutableNotificationContent, fallbackBody: String, fallbackURL: URL?) {
         let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
         let center = UNUserNotificationCenter.current()
-        let fallbackGuard = FallbackGuard()
+        let fallbackGuard = OnceGuard()
 
         center.getNotificationSettings { [weak self] settings in
             guard settings.authorizationStatus != .authorized else { return }
@@ -275,17 +305,3 @@ final class RecordingNotifier: @unchecked Sendable {
     }
 }
 
-/// Thread-safe once-guard: two independent async paths (auth-status timeout,
-/// add() error) race to trigger the osascript fallback — only the first wins.
-private final class FallbackGuard: @unchecked Sendable {
-    private let lock = NSLock()
-    private var fired = false
-
-    func fireOnce() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !fired else { return false }
-        fired = true
-        return true
-    }
-}
