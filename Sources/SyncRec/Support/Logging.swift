@@ -17,7 +17,9 @@ enum Log {
 
     private static let fileLock = NSLock()
 
-    private static let fileURL: URL = {
+    /// nil вне самого приложения: прогон тестов не должен засорять его журнал.
+    private static let fileURL: URL? = {
+        guard ProcessInfo.processInfo.processName == "SyncRec" else { return nil }
         let dir = FileManager.default
             .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("SyncRec", isDirectory: true)
@@ -38,7 +40,7 @@ enum Log {
 
     /// Один предыдущий файл сохраняется (`syncrec.log.1`) — расследовать
     /// вчерашний сбой по обрезанному журналу невозможно.
-    private static func rotateIfNeeded() {
+    private static func rotateIfNeeded(_ fileURL: URL) {
         let fm = FileManager.default
         guard let size = (try? fm.attributesOfItem(atPath: fileURL.path))?[.size] as? UInt64,
               size > maxLogBytes else { return }
@@ -53,13 +55,13 @@ enum Log {
     static func file(_ category: String, _ message: String) {
         logger(category).notice("\(message, privacy: .public)")
         let line = "\(timestampFormatter.string(from: Date())) [\(category)] \(message)\n"
-        guard let data = line.data(using: .utf8) else { return }
+        guard let fileURL, let data = line.data(using: .utf8) else { return }
         fileLock.lock()
         defer { fileLock.unlock() }
         if !FileManager.default.fileExists(atPath: fileURL.path) {
             FileManager.default.createFile(atPath: fileURL.path, contents: nil)
         }
-        rotateIfNeeded()
+        rotateIfNeeded(fileURL)
         if let handle = try? FileHandle(forWritingTo: fileURL) {
             defer { try? handle.close() }
             _ = try? handle.seekToEnd()

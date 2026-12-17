@@ -13,31 +13,45 @@ APP="$HOME/Applications/SyncRec.app"
 rm -rf "$OUTPUT_DIR"
 mkdir -p "$OUTPUT_DIR"
 
+# Постоянный экземпляр мешал бы проверке: останавливаем и возвращаем на место,
+# чем бы она ни кончилась.
+if pgrep -x SyncRec >/dev/null 2>&1; then
+    echo "==> stopping running SyncRec (SIGTERM, graceful)"
+    trap 'open "$APP"' EXIT
+    killall SyncRec || true
+    for _ in $(seq 1 20); do
+        pgrep -x SyncRec >/dev/null 2>&1 || break
+        sleep 0.5
+    done
+    if pgrep -x SyncRec >/dev/null 2>&1; then
+        echo "FAIL: SyncRec still running after 10s" >&2
+        exit 1
+    fi
+fi
+
 echo "==> playing test tone in background (~12s)"
 (
     END=$((SECONDS + 12))
     while [ "$SECONDS" -lt "$END" ]; do
-        afplay /System/Library/Sounds/Glass.aiff
+        afplay -v 0.1 /System/Library/Sounds/Glass.aiff
     done
 ) &
 PLAYER_PID=$!
 
-echo "==> waiting for any previous instance to fully exit"
-for _ in $(seq 1 20); do
-    pgrep -x SyncRec >/dev/null 2>&1 || break
-    sleep 0.5
-done
-
-# Direct binary launch, not `open --args`: open racing a dying instance can
-# attach to it and silently drop the arguments (seen live 15.08 — the smoke
-# instance came up with empty args and never started recording).
+# Через `open`: при прямом запуске бинаря macOS смотрит на разрешения терминала,
+# а не SyncRec, и системный звук молча пишется пустым. -n — всегда новый
+# экземпляр, иначе `open` может отдать аргументы тому, что ещё завершается.
+#
+# -outputMode — домен аргументов UserDefaults: проверка каналов ждёт стерео,
+# какой бы режим ни стоял в настройках.
 echo "==> launching SyncRec in smoke-test mode"
-"$APP/Contents/MacOS/SyncRec" --smoke-test --duration 10 --output-dir "$OUTPUT_DIR" &
+open -n -W -a "$APP" --args -outputMode stereo --smoke-test --duration 10 --output-dir "$OUTPUT_DIR" &
+SMOKE_PID=$!
 
 echo "==> waiting for SyncRec to exit (timeout 60s)"
 EXITED=0
 for i in $(seq 1 120); do
-    if ! pgrep -x SyncRec >/dev/null 2>&1; then
+    if ! kill -0 "$SMOKE_PID" 2>/dev/null; then
         EXITED=1
         break
     fi
@@ -48,6 +62,7 @@ wait "$PLAYER_PID" 2>/dev/null || true
 
 if [ "$EXITED" -ne 1 ]; then
     echo "FAIL: SyncRec did not exit within 60s" >&2
+    killall SyncRec 2>/dev/null || true
     exit 1
 fi
 

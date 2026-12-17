@@ -41,7 +41,15 @@ struct PackBuilderTests {
     }
 }
 
-struct MeetingTextTests {
+struct TranscriberTests {
+    @Test func tamperedWeightsAreRejected() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("не веса".utf8).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        #expect(throws: Transcriber.DownloadError.self) { try Transcriber.verify(file, as: NativeWhisper.vadModelFileName) }
+        #expect(throws: Never.self) { try Transcriber.verify(file, as: "модель-для-сравнения.bin") }
+    }
+
     @Test func splitTracksAreLabelled() {
         #expect(Transcriber.meetingText(["привет", "и тебе"]) == "Микрофон:\nпривет\n\nСобеседники:\nи тебе")
         #expect(Transcriber.meetingText(["привет", nil]) == "Микрофон:\nпривет\n\nСобеседники:\n(дорожка не распознана)")

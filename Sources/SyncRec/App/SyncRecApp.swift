@@ -2,7 +2,7 @@ import AppKit
 
 /// AppKit lifecycle instead of a SwiftUI `App` — `MenuBarExtra(.window)` never
 /// delivered right-clicks at all, so the whole menu bar layer moved to
-/// `NSStatusItem`/`NSPopover` inside `AppDelegate`. `NSApplication.delegate`
+/// `NSStatusItem`/`MenuPanel` inside `AppDelegate`. `NSApplication.delegate`
 /// is weak, so the delegate is pinned in a static var here to keep it alive
 /// for the process lifetime.
 @main

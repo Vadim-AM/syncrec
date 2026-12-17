@@ -95,6 +95,11 @@ struct SettingsView: View {
                     get: { Self.date(fromMinutes: settings.detectToMinutes) },
                     set: { settings.detectToMinutes = Self.minutes(from: $0) }
                 ), displayedComponents: .hourAndMinute)
+                if settings.detectToMinutes <= settings.detectFromMinutes {
+                    Text("«До» должно быть позже «с»: сейчас окно пустое, детект не сработает")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
             } header: {
                 Text("Автодетект звонков")
             } footer: {

@@ -14,7 +14,7 @@ Tap API (macOS 14.4+), без kernel extension и без лишних устро
 Нужны только Command Line Tools, Xcode не требуется:
 
 ```
-Scripts/build.sh      # swift build -c release, на выходе dist/SyncRec.app
+Scripts/build.sh      # тесты и swift build -c release, на выходе dist/SyncRec.app
 Scripts/install.sh    # кладёт в ~/Applications и запускает
 ```
 
@@ -158,22 +158,16 @@ HTML / ТЗ» в панели и в настройках.
 ## Тесты
 
 ```
-swift test
+Scripts/test.sh         # всё, что проверяется без живого железа
+Scripts/smoke_test.sh   # десять секунд настоящей записи установленным приложением
 ```
 
-На машине без полного Xcode.app (только Command Line Tools) `swift test`
-может не найти `Testing.framework` в рантайме. Если это тот случай:
+`test.sh` запускает `swift test` и сам добавляет пути к `Testing.framework`,
+если на машине только Command Line Tools. `build.sh` прогоняет тесты перед
+сборкой.
 
-```
-swift test \
-  -Xswiftc -F -Xswiftc /Library/Developer/CommandLineTools/Library/Developer/Frameworks \
-  -Xlinker -F -Xlinker /Library/Developer/CommandLineTools/Library/Developer/Frameworks \
-  -Xlinker -rpath -Xlinker /Library/Developer/CommandLineTools/Library/Developer/Frameworks \
-  -Xlinker -rpath -Xlinker /Library/Developer/CommandLineTools/Library/Developer/usr/lib
-```
-
-Покрыто то, что проверяется без живого железа: детектор тишины, резамплер,
-настройки, именование файлов.
+Смоук проигрывает звук вслух и проверяет оба канала: нужны включённый звук и
+оба разрешения. Запущенный SyncRec на время проверки останавливается.
 
 ## Known issues
 
@@ -184,6 +178,16 @@ swift test \
 - Bluetooth-гарнитура иногда не отдаёт первый буфер за отведённые 10 секунд
   (переход A2DP → HFP занимает своё время). Запись не начнётся, о причине
   придёт уведомление — повторный старт через пару секунд обычно проходит.
+- После падения или неудачного сведения дорожки остаются в
+  `~/Library/Application Support/SyncRec/tmp/<uuid>/`. Сам SyncRec их не
+  удаляет и напоминает о них при каждом запуске. Обе дорожки начинаются с
+  одного момента. Собрать дорожку в обычный файл, потом папку можно удалить:
+
+  ```
+  afconvert -f m4af -d aac mic.caf mic.m4a
+  ```
+- Временные дорожки пишутся без сжатия, около 700 МБ на час записи. После
+  сведения удаляются.
 - Если после смены подписи или бандла разрешения запутались:
 
   ```

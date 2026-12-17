@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Runs native whisper.cpp transcription (`NativeWhisper`) on finished
@@ -37,11 +38,13 @@ final class Transcriber: @unchecked Sendable {
 
     enum DownloadError: Error, LocalizedError {
         case httpStatus(Int)
+        case checksumMismatch(String)
         case moveFailed(underlying: Error)
 
         var errorDescription: String? {
             switch self {
             case .httpStatus(let code): return "сервер ответил кодом \(code)"
+            case .checksumMismatch(let name): return "контрольная сумма \(name) не совпала, файл не установлен"
             case .moveFailed(let error): return "не удалось сохранить файл: \(error.localizedDescription)"
             }
         }
@@ -169,7 +172,7 @@ final class Transcriber: @unchecked Sendable {
         var downloadedSomething = false
         if !NativeWhisper.isModelInstalled {
             try await downloadModelFile(
-                sourceURL: URL(string: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/\(NativeWhisper.modelFileName)")!,
+                sourceURL: URL(string: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/\(NativeWhisper.modelFileName)")!,
                 destination: NativeWhisper.modelDownloadDestination,
                 reportingAs: name
             )
@@ -177,7 +180,7 @@ final class Transcriber: @unchecked Sendable {
         }
         if !NativeWhisper.isVadModelInstalled {
             try await downloadModelFile(
-                sourceURL: URL(string: "https://huggingface.co/ggml-org/whisper-vad/resolve/main/\(NativeWhisper.vadModelFileName)")!,
+                sourceURL: URL(string: "https://huggingface.co/ggml-org/whisper-vad/resolve/9ffd54a1e1ee413ddf265af9913beaf518d1639b/\(NativeWhisper.vadModelFileName)")!,
                 destination: NativeWhisper.vadModelDownloadDestination,
                 reportingAs: name
             )
@@ -185,6 +188,27 @@ final class Transcriber: @unchecked Sendable {
         }
         if downloadedSomething {
             onModelDownloaded?()
+        }
+    }
+
+    /// SHA-256 весов на закреплённых ревизиях: их разбирает нативный код, и
+    /// подменённый файл не должен до него дойти.
+    private static let checksums = [
+        "ggml-large-v3-turbo-q5_0.bin": "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
+        "ggml-silero-v5.1.2.bin": "29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf"
+    ]
+
+    /// Модель из `SYNCREC_WHISPER_MODEL` суммы не имеет и проходит без сверки.
+    static func verify(_ file: URL, as name: String) throws {
+        guard let expected = checksums[name] else { return }
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        var hash = SHA256()
+        while let chunk = try handle.read(upToCount: 4 << 20), !chunk.isEmpty {
+            hash.update(data: chunk)
+        }
+        guard hash.finalize().map({ String(format: "%02x", $0) }).joined() == expected else {
+            throw DownloadError.checksumMismatch(name)
         }
     }
 
@@ -219,9 +243,12 @@ final class Transcriber: @unchecked Sendable {
                 // this closure returns — the move has to happen in here, not
                 // after the continuation resumes and control returns below.
                 do {
+                    try Self.verify(location, as: destination.lastPathComponent)
                     try? FileManager.default.removeItem(at: destination) // stale partial from a previous failed attempt
                     try FileManager.default.moveItem(at: location, to: destination)
                     continuation.resume(returning: .success(()))
+                } catch let error as DownloadError {
+                    continuation.resume(returning: .failure(error))
                 } catch {
                     continuation.resume(returning: .failure(DownloadError.moveFailed(underlying: error)))
                 }

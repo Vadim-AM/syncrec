@@ -2,16 +2,13 @@ import Foundation
 import Testing
 @testable import SyncRec
 
-/// Настройки на изолированном домене — реальные значения пользователя тесты
-/// не трогают.
-struct SettingsStoreTests {
-    private func freshDefaults() -> UserDefaults {
-        let suite = "com.syncrec.tests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
-        defaults.removePersistentDomain(forName: suite)
-        return defaults
-    }
+/// Пустые настройки во временной папке. Домен с обычным именем остался бы
+/// файлом в ~/Library/Preferences после каждого прогона.
+private func freshDefaults() -> UserDefaults {
+    UserDefaults(suiteName: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path)!
+}
 
+struct SettingsStoreTests {
     /// Грабля, из-за которой существует явная проверка присутствия ключа:
     /// `bool(forKey:)` и `integer(forKey:)` отвечают false/0 и на отсутствующий
     /// ключ тоже, так что дефолт `true` подменялся бы нулём на чистой машине.
@@ -54,6 +51,37 @@ struct SettingsStoreTests {
 
         settings.packHtml = false
         #expect(settings.packArtifactsValue.isEmpty, "одно ТЗ без заметки и HTML — это ничего")
+    }
+}
+
+struct DetectionScheduleTests {
+    private let settings = SettingsStore(defaults: freshDefaults())
+
+    /// 21 декабря 2026 — понедельник.
+    private func date(day: Int, _ hour: Int, _ minute: Int) -> Date {
+        Calendar.current.date(from: DateComponents(year: 2026, month: 12, day: day, hour: hour, minute: minute))!
+    }
+
+    /// По умолчанию 09:00–18:00, правая граница не входит.
+    @Test(arguments: [(8, 59, false), (9, 0, true), (17, 59, true), (18, 0, false)])
+    func windowIsHalfOpen(hour: Int, minute: Int, inside: Bool) {
+        #expect(settings.isWithinDetectionWindow(date(day: 21, hour, minute)) == inside)
+    }
+
+    @Test func weekendsFollowTheToggle() {
+        let friday = date(day: 25, 12, 0), saturday = date(day: 26, 12, 0), sunday = date(day: 27, 12, 0)
+        #expect([friday, saturday, sunday].map { settings.isWithinDetectionWindow($0) } == [true, false, false])
+        settings.detectWeekdaysOnly = false
+        #expect([friday, saturday, sunday].allSatisfy { settings.isWithinDetectionWindow($0) })
+    }
+
+    @Test func snoozeUntilTomorrowEndsAtMidnight() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(identifier: "America/Sao_Paulo"))
+        let evening = try #require(calendar.date(from: DateComponents(year: 2026, month: 12, day: 31, hour: 23, minute: 40)))
+        let midnight = try #require(calendar.date(from: DateComponents(year: 2027, month: 1, day: 1)))
+        #expect(SnoozeStep.endOfDay.until(from: evening, calendar: calendar) == midnight)
+        #expect(SnoozeStep.minutes30.until(from: evening, calendar: calendar) == evening.addingTimeInterval(1800))
     }
 }
 

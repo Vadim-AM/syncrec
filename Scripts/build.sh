@@ -3,6 +3,9 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+echo "==> tests"
+Scripts/test.sh --quiet
+
 echo "==> swift build -c release"
 swift build -c release
 
