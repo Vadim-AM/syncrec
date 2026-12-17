@@ -18,8 +18,7 @@ cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/SyncRec"
 cp "Resources/Info.plist" "$APP_DIR/Contents/Info.plist"
 [ -f "Resources/AppIcon.icns" ] && cp "Resources/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 
-cp "Scripts/syncpack.sh" "Scripts/syncpack-prompt.md" \
-   "Scripts/syncpack_local.py" "Scripts/syncpack-pack.css" "$APP_DIR/Contents/Resources/"
+cp "Scripts/syncpack.sh" "Scripts/syncpack-prompt.md" "$APP_DIR/Contents/Resources/"
 chmod +x "$APP_DIR/Contents/Resources/syncpack.sh"
 
 # whisper.cpp's XCFramework binaryTarget (see Package.swift) embeds its Metal

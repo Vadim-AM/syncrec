@@ -6,8 +6,15 @@ import Foundation
 /// callbacks below. All callbacks fire off the transcriber's own serial
 /// queue — callers hop to MainActor themselves.
 final class Transcriber: @unchecked Sendable {
+    /// Одна встреча — один текст, сколько бы файлов ни дал режим записи.
+    private struct Job {
+        let audio: [URL]
+        let textURL: URL
+        var name: String { textURL.deletingPathExtension().lastPathComponent }
+    }
+
     private let queue = DispatchQueue(label: "com.syncrec.transcriber")
-    private var pending: [URL] = []
+    private var pending: [Job] = []
     private var isBusy = false
     private var lastReportedStatus: String?
     private let nativeWhisper = NativeWhisper()
@@ -19,7 +26,7 @@ final class Transcriber: @unchecked Sendable {
     /// <имя>… 42%", "<имя>: скачиваю модель распознавания… 12%"), или nil,
     /// если очередь пуста.
     var onStateChange: ((String?) -> Void)?
-    /// (аудио, txt) — задание завершилось успехом.
+    /// (первый аудиофайл, txt) — задание завершилось успехом.
     var onFinished: ((URL, URL) -> Void)?
     /// (аудио, краткая причина) — задание не удалось.
     var onFailed: ((URL, String) -> Void)?
@@ -40,10 +47,10 @@ final class Transcriber: @unchecked Sendable {
         }
     }
 
-    func enqueue(url: URL) {
+    func enqueue(_ audio: [URL], textURL: URL) {
         queue.async { [weak self] in
             guard let self else { return }
-            self.pending.append(url)
+            self.pending.append(Job(audio: audio, textURL: textURL))
             self.startNextIfIdle()
         }
     }
@@ -64,12 +71,11 @@ final class Transcriber: @unchecked Sendable {
 
     private func startNextIfIdle() {
         guard !isBusy, !pending.isEmpty else { return }
-        let url = pending.removeFirst()
+        let job = pending.removeFirst()
         isBusy = true
-        let name = url.deletingPathExtension().lastPathComponent
-        reportStatus("Транскрибирую \(name)…")
+        reportStatus("Транскрибирую \(job.name)…")
         Task { [weak self] in
-            await self?.runJob(url: url, name: name)
+            await self?.run(job)
         }
     }
 
@@ -96,7 +102,9 @@ final class Transcriber: @unchecked Sendable {
 
     // MARK: - One job
 
-    private func runJob(url: URL, name: String) async {
+    private func run(_ job: Job) async {
+        let url = job.audio[0]
+        let name = job.name
         let startedAt = Date()
         Log.file("transcribe", "start: \(url.lastPathComponent)")
 
@@ -111,14 +119,25 @@ final class Transcriber: @unchecked Sendable {
         }
 
         do {
-            let text = try await nativeWhisper.transcribe(url: url, language: Self.language) { [weak self] percent in
-                self?.queue.async { self?.reportStatus("Транскрибирую \(name)… \(percent)%") }
+            var parts: [String?] = []
+            for file in job.audio {
+                do {
+                    parts.append(try await nativeWhisper.transcribe(url: file, language: Self.language) { [weak self] percent in
+                        self?.queue.async { self?.reportStatus("Транскрибирую \(name)… \(percent)%") }
+                    })
+                } catch {
+                    // Сбой одной дорожки не должен стоить встрече всего текста.
+                    let isLastHope = file == job.audio.last && parts.allSatisfy { $0 == nil }
+                    guard !isLastHope, !nativeWhisper.isCancelled else { throw error }
+                    Log.file("transcribe", "\(file.lastPathComponent): \(error.localizedDescription)")
+                    onFailed?(file, error.localizedDescription)
+                    parts.append(nil)
+                }
             }
-            let txtURL = url.deletingLastPathComponent().appendingPathComponent("\(name).txt")
-            try text.write(to: txtURL, atomically: true, encoding: .utf8)
+            try Self.meetingText(parts).write(to: job.textURL, atomically: true, encoding: .utf8)
             let elapsed = Date().timeIntervalSince(startedAt)
             Log.file("transcribe", "finish: exit=ok elapsed=\(String(format: "%.1f", elapsed))s")
-            onFinished?(url, txtURL)
+            onFinished?(url, job.textURL)
         } catch {
             let elapsed = Date().timeIntervalSince(startedAt)
             logger.error("Transcription failed for \(url.lastPathComponent, privacy: .public): \(error, privacy: .public)")
@@ -126,6 +145,14 @@ final class Transcriber: @unchecked Sendable {
             onFailed?(url, error.localizedDescription)
         }
         finishJob()
+    }
+
+    /// В раздельном режиме дорожек две, и порядок у них всегда такой:
+    /// микрофон, затем собеседники.
+    static func meetingText(_ parts: [String?]) -> String {
+        let texts = parts.map { $0 ?? "(дорожка не распознана)" }
+        guard texts.count == 2 else { return texts.joined(separator: "\n\n") }
+        return zip(["Микрофон", "Собеседники"], texts).map { "\($0):\n\($1)" }.joined(separator: "\n\n")
     }
 
     // MARK: - Model download

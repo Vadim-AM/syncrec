@@ -36,28 +36,6 @@ final class RecordingController {
     private(set) var lastTranscriptURL: URL?
     /// Статус последней попытки сборки пакета через SyncPack.
     private(set) var packState: PackState = .none
-    /// (сделано, всего) во время пачки; nil — идёт одиночная сборка.
-    private(set) var batchProgress: (done: Int, total: Int)?
-    private var batchSucceeded = 0
-    private var batchFailed = 0
-
-    /// Идёт ли сборка вообще. Одного `packState` мало: внутри пачки он
-    /// переходит в `.done` после каждой встречи, и интерфейс, смотрящий
-    /// только на него, гасил бы индикатор на середине очереди.
-    var isBuildingPacks: Bool { packState == .building || batchProgress != nil }
-
-    /// Сколько транскриптов ждёт разбора. Живёт здесь, а не в `@State`
-    /// панели: панель создаётся один раз за запуск приложения и дальше только
-    /// показывается и прячется, так что её `onAppear` срабатывает
-    /// единственный раз — счётчик, посчитанный там, к следующему открытию
-    /// уже врал бы.
-    private(set) var pendingTranscriptCount = 0
-
-    /// Пересчитывает счётчик — вызывается при каждом открытии панели и после
-    /// каждой сборки.
-    func refreshPendingCount() {
-        pendingTranscriptCount = settings.pendingTranscripts().count
-    }
     var lastError: String?
 
     // MARK: - Collaborators
@@ -125,7 +103,8 @@ final class RecordingController {
         systemWatch = ChannelWatch()
         notifiedAboutWriteFailure = false
         lastTranscriptURL = nil
-        packState = .none
+        // Сборка по прошлой встрече может ещё идти: её результат сбросит статус сам.
+        if packState != .building { packState = .none }
         disableSuddenTermination()
         armStartingWatchdog()
 
@@ -241,7 +220,7 @@ final class RecordingController {
             notifier.notifySaved(url: result.outputURLs[0], duration: result.duration, sizeBytes: result.fileSizeBytes)
             lastRecording = (url: result.outputURLs[0], duration: result.duration, sizeBytes: result.fileSizeBytes)
             if settings.autoTranscribe {
-                result.outputURLs.forEach { transcriber.enqueue(url: $0) }
+                transcriber.enqueue(result.outputURLs, textURL: input.destinationFolder.appendingPathComponent("\(sessionBaseName).txt"))
             }
         } catch {
             Log.file("controller", "finalize FAILED: \(error.localizedDescription)")
@@ -275,49 +254,16 @@ final class RecordingController {
         packBuilder.cancel()
     }
 
-    /// Kicks off SyncPack for the last recording's transcript. No-op if
-    /// there's no transcript yet or a build is already in flight —
-    /// `packBuilder` runs one job at a time.
+    /// Собирает пакет по транскрипту последней записи.
     func buildPack() {
         guard let transcriptURL = lastTranscriptURL, packState != .building else { return }
-        // Ничего не выбрано — собирать нечего, и молча делать всё было бы
-        // худшим ответом на пустой выбор.
         guard !settings.packArtifactsValue.isEmpty else {
             lastError = "Нечего собирать — включи хотя бы заметку или HTML"
             return
         }
+        lastError = nil
         packState = .building
-        packBuilder.build(
-            transcriptURL: transcriptURL,
-            artifacts: settings.packArtifactsValue,
-            backend: settings.packBackend
-        )
-    }
-
-    /// Разбирает все транскрипты, по которым пакет ещё не собирали.
-    ///
-    /// Всегда локально, независимо от переключателя: пачка из десятка встреч —
-    /// это фоновая работа на вечер, и пускать её через облако значит потратить
-    /// лимит на то, что здесь считается бесплатно за минуту на встречу.
-    func buildPendingPacks() {
-        guard packState != .building else { return }
-        guard !settings.packArtifactsValue.isEmpty else {
-            lastError = "Нечего собирать — включи хотя бы заметку или HTML"
-            return
-        }
-
-        let pending = settings.pendingTranscripts()
-        guard !pending.isEmpty else {
-            lastError = "Нет неразобранных транскриптов"
-            return
-        }
-
-        Log.file("syncpack", "batch: \(pending.count) транскриптов, локально")
-        packState = .building
-        batchProgress = (0, pending.count)
-        packBuilder.enqueue(pending.map {
-            PackBuilder.Job(transcriptURL: $0, artifacts: settings.packArtifactsValue, backend: .local)
-        })
+        packBuilder.build(transcriptURL: transcriptURL, artifacts: settings.packArtifactsValue)
     }
 
     // MARK: - Start helpers
@@ -527,9 +473,7 @@ final class RecordingController {
         transcriber.onFinished = { [weak self] audioURL, txtURL in
             Task { @MainActor in
                 guard let self else { return }
-                // Multi-file output modes queue several transcriptions per
-                // session; only the one for the tracked `lastRecording`
-                // unlocks "Собрать пакет".
+                // Пока шла транскрипция, могла закончиться следующая запись.
                 if audioURL == self.lastRecording?.url {
                     self.lastTranscriptURL = txtURL
                 }
@@ -547,47 +491,22 @@ final class RecordingController {
     private func wirePackBuilder() {
         packBuilder.onFinished = { [weak self] transcript, note, html in
             Task { @MainActor in
-                guard let self else { return }
-                self.settings.markProcessed(transcript)
-                self.refreshPendingCount()
-                self.packState = .done(note: note, html: html)
-                // Во время пачки молчим: десять встреч — это десять
-                // уведомлений подряд, и каждое из них человек не просил.
-                // Итог придёт одним сообщением, когда очередь опустеет.
-                if self.batchProgress == nil {
-                    self.notifier.notifyPackReady(noteURL: note, htmlURL: html)
-                } else {
-                    self.batchSucceeded += 1
-                }
+                self?.showPackResult(.done(note: note, html: html), for: transcript)
+                self?.notifier.notifyPackReady(noteURL: note, htmlURL: html)
             }
         }
         packBuilder.onFailed = { [weak self] transcript, reason in
             Task { @MainActor in
-                guard let self else { return }
-                self.packState = .failed(reason)
-                if self.batchProgress == nil {
-                    self.notifier.notifyPackFailed(reason: reason)
-                } else {
-                    self.batchFailed += 1
-                    Log.file("syncpack", "batch: \(transcript.lastPathComponent) — не собрано (\(reason))")
-                }
+                self?.showPackResult(.failed(reason), for: transcript)
+                self?.notifier.notifyPackFailed(reason: reason)
             }
         }
-        packBuilder.onBatchProgress = { [weak self] done, total in
-            Task { @MainActor in self?.batchProgress = (done, total) }
-        }
-        // Очередь опустела: и одиночная сборка, и пачка заканчиваются здесь.
-        packBuilder.onStateChange = { [weak self] isBuilding in
-            Task { @MainActor in
-                guard let self, !isBuilding else { return }
-                if self.batchProgress != nil {
-                    self.notifier.notifyBatchDone(succeeded: self.batchSucceeded, failed: self.batchFailed)
-                    self.batchProgress = nil
-                    self.batchSucceeded = 0
-                    self.batchFailed = 0
-                }
-            }
-        }
+    }
+
+    /// Статус пакета стоит в панели под последней записью, поэтому чужой
+    /// результат — сборка началась до новой записи — там не показывается.
+    private func showPackResult(_ result: PackState, for transcript: URL) {
+        packState = transcript == lastTranscriptURL ? result : .none
     }
 
     private func handleMicFailure(_ error: Error) {

@@ -49,17 +49,11 @@ struct SettingsStoreTests {
         settings.packNote = false
         #expect(settings.packArtifactsValue == "html")
 
+        settings.packSpec = true
+        #expect(settings.packArtifactsValue == "html,spec")
+
         settings.packHtml = false
-        #expect(settings.packArtifactsValue.isEmpty, "нечего собирать — кнопка сборки обязана это заметить")
-    }
-
-    @Test func processedRegistryRoundTrips() {
-        let defaults = freshDefaults()
-        let settings = SettingsStore(defaults: defaults)
-        settings.markProcessed(URL(fileURLWithPath: "/tmp/sync_2026-08-25_1003.txt"))
-
-        let reloaded = SettingsStore(defaults: defaults)
-        #expect(reloaded.processedTranscripts.contains("sync_2026-08-25_1003"))
+        #expect(settings.packArtifactsValue.isEmpty, "одно ТЗ без заметки и HTML — это ничего")
     }
 }
 
@@ -92,5 +86,9 @@ struct FileNamingTests {
         // Занято — следующая сессия в ту же минуту не затирает предыдущую.
         FileManager.default.createFile(atPath: folder.appendingPathComponent("\(first).m4a").path, contents: nil)
         #expect(FileNaming.uniqueBaseName(startingAt: date, in: folder) == "sync_2026-08-25_1259_2")
+
+        // То же для раздельного режима: там файла без суффикса нет.
+        FileManager.default.createFile(atPath: folder.appendingPathComponent("\(first)_2_mic.m4a").path, contents: nil)
+        #expect(FileNaming.uniqueBaseName(startingAt: date, in: folder) == "sync_2026-08-25_1259_3")
     }
 }

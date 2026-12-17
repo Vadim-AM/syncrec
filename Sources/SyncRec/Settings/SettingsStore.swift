@@ -10,24 +10,6 @@ enum CallDetectMode: String, CaseIterable {
     case auto
 }
 
-/// Где разбирать транскрипт: `cloud` — подписка Claude, `local` — модель на
-/// этой машине через Ollama.
-///
-/// Замер 17.08 на одной встрече (~11 мин): облако 107 с, локально 50 с. Облако
-/// точнее в деталях (сроки, номера версий, один лишний исполнитель), локально
-/// бесплатно, не выходит из машины и годится для пачки.
-enum PackBackend: String, CaseIterable {
-    case cloud
-    case local
-
-    var title: String {
-        switch self {
-        case .cloud: return "Облако"
-        case .local: return "Локально"
-        }
-    }
-}
-
 /// UserDefaults-backed settings, observable so SettingsView and
 /// RecordingController pick up changes live.
 @Observable
@@ -42,8 +24,6 @@ final class SettingsStore {
         static let packNote = "packNote"
         static let packHtml = "packHtml"
         static let packSpec = "packSpec"
-        static let packBackend = "packBackend"
-        static let processedTranscripts = "processedTranscripts"
         static let detectFromMinutes = "detectFromMinutes"
         static let detectToMinutes = "detectToMinutes"
         static let hotkeyEnabled = "hotkeyEnabled"
@@ -98,51 +78,6 @@ final class SettingsStore {
         didSet { defaults.set(packSpec, forKey: Keys.packSpec) }
     }
 
-    /// Где считать разбор. Переключается прямо в меню, рядом с тумблерами
-    /// частей: облако и локальная модель различаются не «настройкой один раз
-    /// навсегда», а тем, нужен ли результат сию секунду и с деталями.
-    var packBackend: PackBackend {
-        didSet { defaults.set(packBackend.rawValue, forKey: Keys.packBackend) }
-    }
-
-    /// Имена транскриптов (без расширения), по которым пакет уже собирали.
-    /// По ним считается, сколько встреч ждёт разбора — рядом с транскриптом
-    /// следов не остаётся: заметка уходит в волт под своим именем.
-    private(set) var processedTranscripts: Set<String> {
-        didSet { defaults.set(Array(processedTranscripts), forKey: Keys.processedTranscripts) }
-    }
-
-    func markProcessed(_ transcriptURL: URL) {
-        processedTranscripts.insert(transcriptURL.deletingPathExtension().lastPathComponent)
-    }
-
-    /// Транскрипты в папке записей, по которым пакет ещё не собирали —
-    /// от старых к новым, чтобы пачка разбиралась в хронологическом порядке.
-    func pendingTranscripts() -> [URL] {
-        let folder = effectiveDestinationFolder
-        let contents = (try? FileManager.default.contentsOfDirectory(
-            at: folder,
-            includingPropertiesForKeys: [.contentModificationDateKey],
-            options: [.skipsHiddenFiles]
-        )) ?? []
-
-        let txts = contents.filter { $0.pathExtension == "txt" }
-
-        // Заодно подчищаем реестр: он не чистился никогда, и к моменту
-        // ревью 7 из 16 записей указывали на транскрипты, которых на диске
-        // давно нет. Держать их незачем — имена уникальны по времени, второй
-        // раз такое не появится.
-        let alive = Set(txts.map { $0.deletingPathExtension().lastPathComponent })
-        let stale = processedTranscripts.subtracting(alive)
-        if !stale.isEmpty {
-            processedTranscripts.subtract(stale)
-        }
-
-        return txts
-            .filter { !processedTranscripts.contains($0.deletingPathExtension().lastPathComponent) }
-            .sorted { $0.lastPathComponent < $1.lastPathComponent }
-    }
-
     /// Заполняется, если ⌥⌘R не удалось зарегистрировать (обычно её занял
     /// кто-то другой). Живёт здесь, а не в контроллере, потому что показывает
     /// её окно настроек — оно контроллера не видит. Не персистится: состояние
@@ -159,8 +94,10 @@ final class SettingsStore {
         return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/Vault")
     }
 
-    /// Значение для переменной окружения скрипта сборки.
+    /// Значение для переменной окружения скрипта сборки. Пустое — собирать
+    /// нечего: блоки ТЗ живут внутри заметки и HTML, сами по себе не файл.
     var packArtifactsValue: String {
+        guard packNote || packHtml else { return "" }
         var parts: [String] = []
         if packNote { parts.append("note") }
         if packHtml { parts.append("html") }
@@ -168,10 +105,8 @@ final class SettingsStore {
         return parts.joined(separator: ",")
     }
 
-    /// До какого момента детект молчит — выставляется кнопкой «Не спрашивать
-    /// 2 часа» на самом уведомлении. Не выключает детект: человек, которого
-    /// спросили не вовремя, хочет тишины на этот кусок дня, а не отказа от
-    /// функции. nil или прошедшая дата означают «спрашивать как обычно».
+    /// До какого момента детект молчит — выставляется кнопками `SnoozeStep` на
+    /// уведомлении. nil или прошедшая дата означают «спрашивать как обычно».
     var detectSnoozeUntil: Date? {
         didSet { defaults.set(detectSnoozeUntil, forKey: Keys.detectSnoozeUntil) }
     }
@@ -252,14 +187,6 @@ final class SettingsStore {
         packNote = defaults.object(forKey: Keys.packNote) as? Bool ?? true
         packHtml = defaults.object(forKey: Keys.packHtml) as? Bool ?? true
         packSpec = defaults.object(forKey: Keys.packSpec) as? Bool ?? false
-
-        if let raw = defaults.string(forKey: Keys.packBackend), let backend = PackBackend(rawValue: raw) {
-            packBackend = backend
-        } else {
-            packBackend = .cloud
-        }
-
-        processedTranscripts = Set(defaults.stringArray(forKey: Keys.processedTranscripts) ?? [])
 
         if defaults.object(forKey: Keys.detectWeekdaysOnly) != nil {
             detectWeekdaysOnly = defaults.bool(forKey: Keys.detectWeekdaysOnly)

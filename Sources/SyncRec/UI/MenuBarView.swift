@@ -11,12 +11,6 @@ struct MenuBarView: View {
 
     @State private var appeared = false
 
-    /// Есть чем управлять: либо свежий транскрипт этой сессии, либо
-    /// накопившиеся на диске.
-    private var showsPackSection: Bool {
-        controller.lastTranscriptURL != nil || controller.pendingTranscriptCount > 0
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             switch controller.phase {
@@ -97,11 +91,11 @@ struct MenuBarView: View {
                 .padding(.vertical, 5)
             }
 
-            if controller.isBuildingPacks {
+            if controller.packState == .building {
                 HStack(spacing: 8) {
                     ProgressView()
                         .controlSize(.small)
-                    Text(buildingStatusLine)
+                    Text("Claude собирает пакет…")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -109,10 +103,7 @@ struct MenuBarView: View {
                 .padding(.vertical, 5)
             }
 
-            // Раньше весь блок висел на «была ли запись в этой сессии», и
-            // после перезапуска приложения разобрать вчерашнюю встречу было
-            // нечем: транскрипты на диске лежат, а управления нет.
-            if showsPackSection {
+            if controller.lastTranscriptURL != nil {
                 // Заголовок секции — не украшение: тумблеры и переключатель
                 // висели сразу под кнопкой записи, и к чему относятся
                 // «Заметка / HTML / ТЗ», приходилось догадываться.
@@ -144,10 +135,6 @@ struct MenuBarView: View {
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
 
-                // Снятые все три тумблера — состояние, из которого кнопки
-                // сборки ничего не сделают. Раньше это выяснялось только после
-                // нажатия, ошибкой внизу панели; теперь причина видна там же,
-                // где её создают.
                 if nothingSelected {
                     Text("Выбери, что собрать")
                         .font(.caption2)
@@ -156,42 +143,12 @@ struct MenuBarView: View {
                         .padding(.bottom, 2)
                 }
 
-                // Где считать — рядом с тем, что считать: выбор между облаком
-                // и локальной моделью делается не раз навсегда, а по встрече.
-                // Нужен результат сейчас и с деталями — облако; можно подождать
-                // минуту и не тратить лимит — локально.
-                BackendPicker(backend: Binding(
-                    get: { controller.settings.packBackend },
-                    set: { controller.settings.packBackend = $0 }
-                ))
-                .padding(.horizontal, 8)
-                .padding(.top, 4)
-                .padding(.bottom, 4)
-
-                if controller.lastTranscriptURL != nil {
-                    MenuRow(title: "Собрать пакет", systemImage: "sparkles") {
-                        guard controller.lastTranscriptURL != nil, !controller.isBuildingPacks else { return }
-                        Log.file("ui", "build pack button tapped")
-                        controller.buildPack()
-                    }
-                    .opacity(packButtonDisabled ? 0.4 : 1.0)
+                MenuRow(title: "Собрать пакет", systemImage: "sparkles") {
+                    Log.file("ui", "build pack button tapped")
+                    controller.buildPack()
                 }
+                .opacity(nothingSelected || controller.packState == .building ? 0.4 : 1.0)
 
-                if controller.pendingTranscriptCount > 0 {
-                    MenuRow(
-                        title: "Разобрать накопившееся локально · \(controller.pendingTranscriptCount)",
-                        systemImage: "square.stack.3d.up"
-                    ) {
-                        guard !controller.isBuildingPacks else { return }
-                        Log.file("ui", "batch pack button tapped")
-                        controller.buildPendingPacks()
-                    }
-                    .opacity(batchButtonDisabled ? 0.4 : 1.0)
-                }
-
-                // Разбор и навигация по приложению — разные вещи: без этой
-                // черты «Разобрать накопившееся» читалось как соседка «Папки
-                // записей».
                 Divider()
                     .padding(.vertical, 4)
             }
@@ -261,21 +218,9 @@ struct MenuBarView: View {
         switch controller.packState {
         case .none: packMark = "—"
         case .building: packMark = "…"
-        // Состав, а не голая галочка: «Пакет ✓» одинаково ставился и за
-        // полный пакет, и за один HTML без заметки — отличить собранное от
-        // недособранного было нельзя.
-        case .done:
-            let parts = controller.settings.packArtifactsValue
-                .split(separator: ",")
-                .map { part -> String in
-                    switch part {
-                    case "note": return "заметка"
-                    case "html": return "HTML"
-                    case "spec": return "ТЗ"
-                    default: return String(part)
-                    }
-                }
-            packMark = parts.isEmpty ? "✓" : "✓ (\(parts.joined(separator: " · ")))"
+        case .done(let note, let html):
+            let parts = [note.map { _ in "заметка" }, html.map { _ in "HTML" }].compactMap { $0 }
+            packMark = "✓ (\(parts.joined(separator: " · ")))"
         case .failed: packMark = "✗"
         }
 
@@ -285,25 +230,6 @@ struct MenuBarView: View {
     /// Ни одной части пакета не выбрано — собирать нечего.
     private var nothingSelected: Bool {
         controller.settings.packArtifactsValue.isEmpty
-    }
-
-    private var packButtonDisabled: Bool {
-        controller.lastTranscriptURL == nil || controller.isBuildingPacks || nothingSelected
-    }
-
-    private var batchButtonDisabled: Bool {
-        controller.isBuildingPacks || nothingSelected
-    }
-
-    /// «Claude собирает пакет…» / «Локальная модель разбирает…» /
-    /// «Разбираю пачку · 3 из 7».
-    private var buildingStatusLine: String {
-        if let progress = controller.batchProgress {
-            return "Разбираю пачку · \(progress.done) из \(progress.total)"
-        }
-        return controller.settings.packBackend == .local
-            ? "Локальная модель разбирает…"
-            : "Claude собирает пакет…"
     }
 
     private var isDetectActive: Bool {
@@ -514,47 +440,6 @@ private struct SectionHeader: View {
             .padding(.horizontal, 8)
             .padding(.top, 4)
             .padding(.bottom, 3)
-    }
-}
-
-/// Где считать разбор. Сегменты, а не третий чекбокс в ряду тумблеров:
-/// «облако/локально» — это выбор одного из двух, а не ещё одна включаемая
-/// часть пакета, и путать эти два вида выбора одинаковым видом нельзя.
-///
-/// Два решения по виду, оба из первой версии, которая смотрелась чужеродно:
-/// сегменты делят ширину поровну (иначе дорожка заканчивалась пустым серым
-/// хвостом), а выбранный подсвечен мягкой заливкой акцента, а не сплошной —
-/// сплошная спорила по весу с «Начать запись» и перетягивала взгляд на себя.
-private struct BackendPicker: View {
-    @Binding var backend: PackBackend
-
-    var body: some View {
-        HStack(spacing: 3) {
-            ForEach(PackBackend.allCases, id: \.self) { option in
-                segment(option)
-            }
-        }
-        .padding(2.5)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.secondary.opacity(0.14))
-        )
-    }
-
-    private func segment(_ option: PackBackend) -> some View {
-        let isSelected = backend == option
-        return Text(option.title)
-            .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
-            .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 2.5)
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(isSelected ? Color.accentColor.opacity(0.22) : Color.clear)
-            )
-            .contentShape(Rectangle())
-            .onTapGesture { backend = option }
-            .animation(.easeOut(duration: 0.12), value: isSelected)
     }
 }
 

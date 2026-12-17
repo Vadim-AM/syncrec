@@ -12,14 +12,12 @@ enum FileNaming {
     }
 
     /// Returns a base name (no extension) guaranteed not to collide with an
-    /// existing `<name>.m4a` in `folder`. Split mode adds its own `_mic`/
-    /// `_system` suffixes on top of this, which is safe: two sessions
-    /// starting in the same minute are already vanishingly rare.
+    /// existing recording in `folder`, whichever output mode made it.
     static func uniqueBaseName(startingAt date: Date = Date(), in folder: URL, fileManager: FileManager = .default) -> String {
         let stem = "sync_\(formatter().string(from: date))"
         var candidate = stem
         var suffix = 2
-        while fileManager.fileExists(atPath: folder.appendingPathComponent("\(candidate).m4a").path) {
+        while ["", "_mic"].contains(where: { fileManager.fileExists(atPath: folder.appendingPathComponent("\(candidate)\($0).m4a").path) }) {
             candidate = "\(stem)_\(suffix)"
             suffix += 1
         }
