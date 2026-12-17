@@ -50,14 +50,9 @@ final class NativeWhisper: @unchecked Sendable {
         cancelFlag.withLock { $0 = true }
     }
 
-    /// q5_0 quantization — see the handoff report for the on-device
-    /// comparison against the full-precision `ggml-large-v3-turbo.bin` that
-    /// picked it (identical choice Speakeasy made on this same Mac, on
-    /// different sample recordings): the two produced the same transcript
-    /// bar punctuation, with warm-run latency within noise of each other.
-    /// Переопределяется `SYNCREC_WHISPER_MODEL` — сравнивать распознаватели
-    /// иначе нельзя: имя веса зашито в константу, а пересобирать приложение
-    /// ради каждого прогона на одной и той же записи бессмысленно.
+    /// q5_0 quantization: same transcript as the full-precision
+    /// `ggml-large-v3-turbo.bin` bar punctuation, same speed, a third of the size.
+    /// `SYNCREC_WHISPER_MODEL` overrides it to compare models on one recording.
     static var modelFileName: String {
         ProcessInfo.processInfo.environment["SYNCREC_WHISPER_MODEL"]
             ?? "ggml-large-v3-turbo-q5_0.bin"
@@ -72,8 +67,7 @@ final class NativeWhisper: @unchecked Sendable {
     /// made the hallucination disappear entirely (empty output instead of
     /// invented text) at the cost of a small, deterministic transcript
     /// change on a real speech sample (one dropped trailing word, one
-    /// homophone-ish substitution) — see the handoff report's measurement
-    /// table for both sides of that trade-off. Worth it: an invented
+    /// homophone-ish substitution). Worth it: an invented
     /// sentence in a meeting transcript is a much worse failure than a
     /// dropped word at a segment boundary.
     static let vadModelFileName = "ggml-silero-v5.1.2.bin"

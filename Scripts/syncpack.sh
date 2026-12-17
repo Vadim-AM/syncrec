@@ -3,50 +3,33 @@ set -euo pipefail
 
 # syncpack.sh <transcript.txt> [--dry-run]
 #
-# Собирает промпт из syncpack-prompt.md и вызывает headless `claude -p`,
-# который создаёт decision-заметку в волте и HTML-пакет ТЗ на Desktop.
-# Контракт вывода: последние строки stdout — `NOTE: <path>` и `HTML: <path>`
-# (их парсит PackBuilder.swift).
+# Собирает пакет по транскрипту встречи: decision-заметку в Obsidian-волт и
+# HTML на Desktop. Вывод для PackBuilder.swift: строки `NOTE: <путь>` и
+# `HTML: <путь>`, при отказе — последняя строка stderr `error: …`.
 #
-# Песочница: SYNCPACK_VAULT / SYNCPACK_DESKTOP переопределяют целевые пути
-# (для тестовых прогонов без записи в настоящий волт).
-# --dry-run: напечатать собранный промпт и выйти (отладка шаблона, claude
-# не вызывается, денег/лимита не тратит).
+# Транскрипт — чужая речь, поэтому модель умеет одно: создавать файлы в пустой
+# временной папке. Волта она не видит, готовое раскладывает этот скрипт.
+#
+# SYNCPACK_VAULT и SYNCPACK_DESKTOP меняют целевые папки, SYNCPACK_ARTIFACTS —
+# состав пакета (note, html, spec). --dry-run печатает промпт и выходит.
 
 TRANSCRIPT="${1:?usage: syncpack.sh <transcript.txt> [--dry-run]}"
 DRY_RUN="${2:-}"
 
-[ -f "$TRANSCRIPT" ] || { echo "error: transcript not found: $TRANSCRIPT" >&2; exit 1; }
+fail() { echo "error: $1" >&2; exit 1; }
+
+[ -f "$TRANSCRIPT" ] || fail "транскрипт не найден: $TRANSCRIPT"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 TEMPLATE="$SCRIPT_DIR/syncpack-prompt.md"
-[ -f "$TEMPLATE" ] || { echo "error: prompt template not found: $TEMPLATE" >&2; exit 1; }
+[ -f "$TEMPLATE" ] || fail "шаблон промпта не найден: $TEMPLATE"
 
-VAULT="${SYNCPACK_VAULT:-$HOME/Documents/Vault}"
+NOTES="${SYNCPACK_VAULT:-$HOME/Documents/Vault}/01-work/decisions"
 DESKTOP="${SYNCPACK_DESKTOP:-$HOME/Desktop}"
-
-# Что собирать. Раньше пакет всегда делался целиком, но ТЗ-блоки нужны
-# в лучшем случае каждой третьей встрече: статус-синк или ретро не про
-# требования, и заставлять модель их выдумывать — верный способ получить
-# правдоподобный вымысел в рабочем документе.
-SYNCPACK_ARTIFACTS="${SYNCPACK_ARTIFACTS:-note,html,spec}"
-
-# Где считать: облако (подписка Claude) или локальная модель.
-#
-# Локальный путь — отдельный скрипт с прямым запросом в Ollama, а НЕ тот же
-# claude CLI, направленный на локальный сервер. Так пробовали 17.08: клиент
-# тащит свой системный промпт с описаниями инструментов и ждёт ответ формата
-# Anthropic, локальная модель в контракт не попадает — прогон висел 17 минут и
-# не создал ни одного файла. Прямой запрос той же модели: 66 секунд.
-SYNCPACK_BACKEND="${SYNCPACK_BACKEND:-cloud}"
-SYNCPACK_LOCAL_MODEL="${SYNCPACK_LOCAL_MODEL:-qwen3.8:27b-mtp-q8_0}"
-SYNCPACK_LOCAL_URL="${SYNCPACK_LOCAL_URL:-http://localhost:11434}"
-
-if [ "$SYNCPACK_BACKEND" != "local" ]; then
-    CLAUDE_BIN="$(command -v claude || true)"
-    [ -n "$CLAUDE_BIN" ] || CLAUDE_BIN="/opt/homebrew/bin/claude"
-    [ -x "$CLAUDE_BIN" ] || { echo "error: claude CLI not found" >&2; exit 1; }
-fi
+ARTIFACTS="${SYNCPACK_ARTIFACTS:-note,html,spec}"
+ARTIFACTS="${ARTIFACTS// /}"
+wants() { case ",$ARTIFACTS," in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
+wants note || wants html || fail "нечего собирать: нужна заметка или HTML"
 
 # Дата встречи — из имени файла sync_YYYY-MM-DD_HHMM.*, иначе mtime файла.
 BASENAME="$(basename "$TRANSCRIPT" .txt)"
@@ -56,160 +39,140 @@ else
     DATE="$(date -r "$TRANSCRIPT" +%Y-%m-%d)"
 fi
 
-# Длительность — из соседнего .m4a с тем же basename, если он есть.
-AUDIO="$(dirname "$TRANSCRIPT")/$BASENAME.m4a"
+# Длительность — из записи рядом; в раздельном режиме у неё суффикс дорожки.
 DURATION_MIN="?"
-if [ -f "$AUDIO" ]; then
+for AUDIO in "${TRANSCRIPT%.txt}.m4a" "${TRANSCRIPT%.txt}_mic.m4a"; do
+    [ -f "$AUDIO" ] || continue
     SECS="$(afinfo "$AUDIO" 2>/dev/null | awk '/estimated duration/{print int($3)}')"
-    [ -n "$SECS" ] && DURATION_MIN="$(( (SECS + 59) / 60 ))"
-fi
+    [ -z "$SECS" ] || DURATION_MIN="$(( (SECS + 59) / 60 ))"
+    break
+done
 
-# Локальная сборка — отдельный путь целиком: свой промпт (без описаний
-# инструментов), структурный ответ по JSON-схеме и рендер файлов на нашей
-# стороне. Общее с облачным путём только вход и выходной контракт.
-if [ "$SYNCPACK_BACKEND" = "local" ]; then
-    LOCAL_SCRIPT="$SCRIPT_DIR/syncpack_local.py"
-    [ -f "$LOCAL_SCRIPT" ] || { echo "error: syncpack_local.py not found: $LOCAL_SCRIPT" >&2; exit 1; }
-    LOCAL_ARGS=(
-        "$TRANSCRIPT"
-        --date "$DATE"
-        --duration "$DURATION_MIN"
-        --audio-name "$BASENAME"
-        --vault "$VAULT"
-        --desktop "$DESKTOP"
-        --artifacts "$SYNCPACK_ARTIFACTS"
-        --model "$SYNCPACK_LOCAL_MODEL"
-        --url "$SYNCPACK_LOCAL_URL"
-    )
-    [ "$DRY_RUN" = "--dry-run" ] && LOCAL_ARGS+=(--dry-run)
-    exec /usr/bin/python3 "$LOCAL_SCRIPT" "${LOCAL_ARGS[@]}"
-fi
+WORK="$(cd "$(mktemp -d -t syncpack)" && pwd -P)"
+trap 'rm -rf "$WORK"' EXIT
+mkdir "$WORK/out"
 
-# Подстановка шаблона: python3, не sed — транскрипт содержит /, &, переносы.
-PROMPT="$(python3 - "$TEMPLATE" "$TRANSCRIPT" "$DATE" "$BASENAME" "$DURATION_MIN" "$VAULT" "$DESKTOP" "$SYNCPACK_ARTIFACTS" <<'PY'
-import sys, pathlib, os
-tpl, transcript, date, name, duration, vault, desktop, artifacts = sys.argv[1:9]
+python3 - "$TEMPLATE" "$TRANSCRIPT" "$DATE" "$BASENAME" "$DURATION_MIN" "$NOTES" "$WORK/out" "$ARTIFACTS" > "$WORK/prompt.md" <<'PY'
+import os, pathlib, sys
+template, transcript, date, name, duration, notes, out, artifacts = sys.argv[1:9]
 
-# Персонализация живёт вне репозитория — переменная окружения, иначе
-# локальный файл рядом с логом приложения, иначе нейтральный дефолт.
-# Раньше имя, должность, работодатель и внутренний жаргон были вшиты прямо
-# в шаблон и уезжали в каждый клон публичного репозитория.
+# Персонализация живёт вне репозитория: переменная окружения, иначе локальный
+# файл рядом с журналом приложения, иначе нейтральный дефолт.
 PERSONA_DIR = pathlib.Path.home() / "Library" / "Application Support" / "SyncRec"
 
 def personal(env_name, file_name, default):
-    value = os.environ.get(env_name)
-    if value:
-        return value.strip()
+    value = os.environ.get(env_name, "").strip()
     path = PERSONA_DIR / file_name
-    if path.exists() and path.read_text(encoding="utf-8").strip():
-        return path.read_text(encoding="utf-8").strip()
-    return default
+    if not value and path.exists():
+        value = path.read_text(encoding="utf-8").strip()
+    return value or default
 
-persona = personal("SYNCPACK_PERSONA", "persona.txt", "ассистент, разбирающий рабочие встречи")
-note_tags = personal("SYNCPACK_NOTE_TAGS", "note-tags.txt", "meeting")
-glossary_raw = personal("SYNCPACK_GLOSSARY", "glossary.txt", "")
-glossary = f" Словарь распознавателя: {glossary_raw}" if glossary_raw else ""
+glossary = personal("SYNCPACK_GLOSSARY", "glossary.txt", "")
 
-wanted = {a.strip() for a in artifacts.split(",") if a.strip()}
+wanted = {a.strip() for a in artifacts.split(",")}
 lines = []
 if "note" in wanted:
     lines.append("- **Заметка в волт** (задача 1) — обязательно.")
 if "html" in wanted:
-    lines.append("- **HTML-пакет на Desktop** (задача 3) — обязательно.")
+    lines.append("- **HTML-пакет** (задача 3) — обязательно.")
 if "spec" in wanted:
     lines.append("- **ТЗ-блоки** (задача 2) — если на встрече обсуждали требования; если нет, честно пропусти.")
 else:
     lines.append("- ТЗ-блоки НЕ нужны: даже если встреча была про требования, не составляй их.")
-artifacts_block = "\n".join(lines)
-text = pathlib.Path(tpl).read_text(encoding="utf-8")
-tr = pathlib.Path(transcript).read_text(encoding="utf-8")
-for key, value in (("{{TRANSCRIPT}}", tr), ("{{DATE}}", date), ("{{AUDIO_NAME}}", name),
-                   ("{{DURATION_MIN}}", duration), ("{{VAULT}}", vault), ("{{DESKTOP}}", desktop),
-                   ("{{ARTIFACTS}}", artifacts_block), ("{{PERSONA}}", persona),
-                   ("{{NOTE_TAGS}}", note_tags), ("{{GLOSSARY}}", glossary)):
+
+existing = sorted(p.stem for p in pathlib.Path(notes).glob("*.md"))
+
+text = pathlib.Path(template).read_text(encoding="utf-8")
+# Транскрипт подставляется последним: похожее на плейсхолдер в нём — просто текст.
+for key, value in (
+    ("{{PERSONA}}", personal("SYNCPACK_PERSONA", "persona.txt", "ассистент, разбирающий рабочие встречи")),
+    ("{{NOTE_TAGS}}", personal("SYNCPACK_NOTE_TAGS", "note-tags.txt", "meeting")),
+    ("{{GLOSSARY}}", f" Словарь распознавателя: {glossary}" if glossary else ""),
+    ("{{DATE}}", date),
+    ("{{AUDIO_NAME}}", name),
+    ("{{DURATION_MIN}}", duration),
+    ("{{OUT}}", out),
+    ("{{ARTIFACTS}}", "\n".join(lines)),
+    ("{{EXISTING_NOTES}}", "\n".join(f"- {n}" for n in existing) or "(пока нет ни одной)"),
+    ("{{TRANSCRIPT}}", pathlib.Path(transcript).read_text(encoding="utf-8")),
+):
     text = text.replace(key, value)
 sys.stdout.write(text)
 PY
-)"
 
 if [ "$DRY_RUN" = "--dry-run" ]; then
-    echo "$PROMPT"
+    cat "$WORK/prompt.md"
     exit 0
 fi
 
-echo "==> syncpack: date=$DATE audio=$BASENAME duration=${DURATION_MIN}min vault=$VAULT" >&2
+CLAUDE_BIN="$(command -v claude || echo /opt/homebrew/bin/claude)"
+[ -x "$CLAUDE_BIN" ] || fail "claude CLI не найден"
 
-MODEL_ARGS=(--model claude-opus-5 --max-budget-usd 2)
+echo "==> syncpack: date=$DATE audio=$BASENAME duration=${DURATION_MIN}min artifacts=$ARTIFACTS" >&2
 
-# claude запускается в фоне с ловушкой на сигналы, а не в подстановке
-# команд. Причина: приложение прибивает задание по таймауту через
-# `terminate()`, который приходит ЭТОМУ скрипту. Внутри `$( )` клиент был
-# ребёнком, сигнал ему не адресовался и по группе не рассылался — bash
-# умирал, приложение показывало «пакет не собрался», а осиротевший claude
-# продолжал работать и мог дописать файлы в волт задним числом.
-CLAUDE_PID=""
-CLAUDE_OUT="$(mktemp -t syncpack)"
-cleanup_claude() {
-    if [ -n "$CLAUDE_PID" ] && kill -0 "$CLAUDE_PID" 2>/dev/null; then
-        kill -TERM "$CLAUDE_PID" 2>/dev/null || true
-    fi
-    rm -f "$CLAUDE_OUT"
-}
-trap cleanup_claude TERM INT EXIT
-
-"$CLAUDE_BIN" -p "$PROMPT" \
-    --add-dir "$(dirname "$TRANSCRIPT")" \
-    --add-dir "$VAULT" \
-    --add-dir "$DESKTOP" \
-    --permission-mode acceptEdits \
-    --allowedTools "Read,Glob,Grep,Write,Edit" \
-    "${MODEL_ARGS[@]}" \
-    --output-format text > "$CLAUDE_OUT" &
+# --tools и --restricted вместе: есть только Write, и только внутри текущей
+# папки. Одного --allowedTools мало — он разрешает без вопроса, а не запрещает.
+(
+    cd "$WORK/out"
+    exec "$CLAUDE_BIN" -p \
+        --restricted --strict-mcp-config --tools "Write" \
+        --permission-mode acceptEdits \
+        --model opus --max-budget-usd 2 \
+        --output-format text < "$WORK/prompt.md" > "$WORK/claude.log" 2> "$WORK/claude.err"
+) &
 CLAUDE_PID=$!
 
-CLAUDE_STATUS=0
-wait "$CLAUDE_PID" || CLAUDE_STATUS=$?
-CLAUDE_PID=""
-OUTPUT="$(cat "$CLAUDE_OUT")"
+# Приложение останавливает сборку сигналом этому скрипту, сам claude его не
+# получает и продолжил бы работать один.
+stop_claude() {
+    kill -TERM "$CLAUDE_PID" 2>/dev/null || return 0
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        kill -0 "$CLAUDE_PID" 2>/dev/null || return 0
+        sleep 0.5
+    done
+    kill -KILL "$CLAUDE_PID" 2>/dev/null || true
+}
+trap stop_claude TERM INT
 
-if [ "$CLAUDE_STATUS" -ne 0 ]; then
-    echo "error: claude завершился с кодом $CLAUDE_STATUS" >&2
-    echo "$OUTPUT" >&2
-    exit "$CLAUDE_STATUS"
-fi
+STATUS=0
+wait "$CLAUDE_PID" || STATUS=$?
+trap '' TERM INT
 
-# Контракт: в выводе обязаны быть строки для того, что просили собрать —
-# и только для него. Требовать обе строки безусловно нельзя с тех пор, как
-# части пакета выбираются тумблерами: модель, честно собравшая одну заметку,
-# получала «нарушение контракта» за отсутствие HTML, которого у неё не
-# просили. Грепаем по всему stdout, не доверяя модели соблюсти «только эти
-# строки» буквально.
-NOTE_LINE="$(echo "$OUTPUT" | grep -E '^NOTE: ' | tail -1 || true)"
-HTML_LINE="$(echo "$OUTPUT" | grep -E '^HTML: ' | tail -1 || true)"
+# Переносит готовый файл; одноимённый прежний разбор не перезаписывает.
+place() { # <файл> <папка>
+    local name="${1##*/}" target n=2
+    target="$2/$name"
+    while [ -e "$target" ]; do
+        target="$2/${name%.*} ($n).${name##*.}"
+        n=$((n + 1))
+    done
+    mkdir -p "$2" && mv "$1" "$target" && echo "$target"
+}
 
+# Готовое раскладывается и после отказа: прогон платный, а файл уже целый.
+SAVED=""
 MISSING=""
-case ",$SYNCPACK_ARTIFACTS," in
-    *,note,*) [ -z "$NOTE_LINE" ] && MISSING="$MISSING NOTE" ;;
-esac
-case ",$SYNCPACK_ARTIFACTS," in
-    *,html,*) [ -z "$HTML_LINE" ] && MISSING="$MISSING HTML" ;;
-esac
+deliver() { # <часть> <расширение> <папка> <метка> <название>
+    local file target found=""
+    wants "$1" || return 0
+    while IFS= read -r file; do
+        if ! target="$(place "$file" "$3")"; then
+            trap - EXIT
+            fail "$5: не удалось перенести в $3, готовый файл остался здесь: $file"
+        fi
+        found=1
+        echo "$4: $target"
+    done < <(find "$WORK/out" -type f -name "*.$2")
+    if [ -n "$found" ]; then SAVED="$SAVED $5"; else MISSING="$MISSING $5"; fi
+}
+deliver note md "$NOTES" NOTE заметка
+deliver html html "$DESKTOP" HTML HTML
 
-if [ -n "$MISSING" ]; then
-    echo "error: output contract violated (нет строк:$MISSING); full output follows" >&2
-    echo "$OUTPUT" >&2
-    exit 2
+if [ "$STATUS" -eq 0 ] && [ -z "$MISSING" ]; then exit 0; fi
+
+cat "$WORK/claude.err" "$WORK/claude.log" >&2
+REASON="модель не создала:$MISSING"
+if [ "$STATUS" -ne 0 ]; then
+    REASON="claude завершился с кодом $STATUS: $(cat "$WORK/claude.err" "$WORK/claude.log" | sed '/^$/d' | tail -n 1)"
 fi
-
-NOTE_PATH="${NOTE_LINE#NOTE: }"
-HTML_PATH="${HTML_LINE#HTML: }"
-
-# Проверяем существование только того, о чём модель отчиталась. Раньше
-# проверялись оба пути безусловно, и сборка одной заметки падала с «reported
-# html does not exist: » — с пустым путём в сообщении, потому что HTML никто
-# и не просил.
-[ -z "$NOTE_LINE" ] || [ -f "$NOTE_PATH" ] || { echo "error: reported note does not exist: $NOTE_PATH" >&2; exit 3; }
-[ -z "$HTML_LINE" ] || [ -f "$HTML_PATH" ] || { echo "error: reported html does not exist: $HTML_PATH" >&2; exit 3; }
-
-echo "$NOTE_LINE"
-echo "$HTML_LINE"
+fail "$REASON${SAVED:+ (сохранено:$SAVED)}"

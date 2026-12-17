@@ -14,7 +14,7 @@ Tap API (macOS 14.4+), без kernel extension и без лишних устро
 Нужны только Command Line Tools, Xcode не требуется:
 
 ```
-Scripts/build.sh      # swift build -c release, на выходе dist/SyncRec.app
+Scripts/build.sh      # тесты и swift build -c release, на выходе dist/SyncRec.app
 Scripts/install.sh    # кладёт в ~/Applications и запускает
 ```
 
@@ -64,7 +64,8 @@ Ad-hoc подпись меняет идентичность бандла при 
 
 - Стерео: один файл, канал 0 — микрофон, канал 1 — собеседники.
 - Моно-микс: один файл, оба канала усреднены.
-- Раздельные файлы: `<имя>_mic.m4a` и `<имя>_system.m4a`.
+- Раздельные файлы: `<имя>_mic.m4a` и `<имя>_system.m4a`, транскрипт на
+  встречу один — `<имя>.txt`.
 
 ## Автовыбор микрофона
 
@@ -128,40 +129,45 @@ Silicon, без Python/uv/ffmpeg) и положить `.txt` рядом с ау�
 
 ## Разбор встречи
 
-Готовый транскрипт можно разложить в рабочий пакет: decision-заметку в
-Obsidian-волт и HTML на Desktop. Что именно собирать — тумблеры «Заметка /
-HTML / ТЗ», они есть и в панели, и в настройках.
+Транскрипт последней записи можно разложить в рабочий пакет: decision-заметку
+в Obsidian-волт и HTML на Desktop. Состав выбирается тумблерами «Заметка /
+HTML / ТЗ» в панели и в настройках.
 
-Персонализация промптов держится вне репозитория. Роль, теги заметки и
-словарь сокращений распознавателя читаются из переменных окружения
-`SYNCPACK_PERSONA`, `SYNCPACK_NOTE_TAGS`, `SYNCPACK_GLOSSARY` либо из файлов
-`persona.txt`, `note-tags.txt`, `glossary.txt` в
-`~/Library/Application Support/SyncRec/`. Без них работают нейтральные
-дефолты.
+Нужны:
 
-Каждое решение и задача сопровождаются дословной цитатой из транскрипта;
-скрипт сверяет их с исходником и печатает долю подтверждённых — её падение
-означает, что модель начала сочинять.
+- `claude` CLI 2.1.248 или новее с выполненным входом, ищется в `PATH` и в
+  `/opt/homebrew/bin`. Модель: текущий Opus, потолок 2 $ на встречу.
+- `python3` из Command Line Tools.
+
+Модель только создаёт файлы в пустой временной папке, доступа к волту у неё
+нет: для ссылок она получает имена существующих заметок. Готовые файлы
+раскладывает `syncpack.sh`, одноимённые не перезаписываются.
+
+| Переменная | Что задаёт | Без неё |
+|---|---|---|
+| `SYNCPACK_VAULT` | корень волта, заметка ложится в `01-work/decisions` | `~/Documents/Vault` |
+| `SYNCPACK_DESKTOP` | папка для HTML | `~/Desktop` |
+| `SYNCPACK_PERSONA` | кто разбирает встречу | файл `persona.txt` |
+| `SYNCPACK_NOTE_TAGS` | теги заметки | файл `note-tags.txt` |
+| `SYNCPACK_GLOSSARY` | словарь сокращений распознавателя | файл `glossary.txt` |
+
+Файлы лежат в `~/Library/Application Support/SyncRec/`, без них работают
+нейтральные дефолты. Проверить промпт без вызова модели:
+`Scripts/syncpack.sh <транскрипт.txt> --dry-run`.
 
 ## Тесты
 
 ```
-swift test
+Scripts/test.sh         # всё, что проверяется без живого железа
+Scripts/smoke_test.sh   # десять секунд настоящей записи установленным приложением
 ```
 
-На машине без полного Xcode.app (только Command Line Tools) `swift test`
-может не найти `Testing.framework` в рантайме. Если это тот случай:
+`test.sh` запускает `swift test` и сам добавляет пути к `Testing.framework`,
+если на машине только Command Line Tools. `build.sh` прогоняет тесты перед
+сборкой.
 
-```
-swift test \
-  -Xswiftc -F -Xswiftc /Library/Developer/CommandLineTools/Library/Developer/Frameworks \
-  -Xlinker -F -Xlinker /Library/Developer/CommandLineTools/Library/Developer/Frameworks \
-  -Xlinker -rpath -Xlinker /Library/Developer/CommandLineTools/Library/Developer/Frameworks \
-  -Xlinker -rpath -Xlinker /Library/Developer/CommandLineTools/Library/Developer/usr/lib
-```
-
-Покрыто то, что проверяется без живого железа: детектор тишины, резамплер,
-настройки, именование файлов.
+Смоук проигрывает звук вслух и проверяет оба канала: нужны включённый звук и
+оба разрешения. Запущенный SyncRec на время проверки останавливается.
 
 ## Known issues
 
@@ -172,6 +178,16 @@ swift test \
 - Bluetooth-гарнитура иногда не отдаёт первый буфер за отведённые 10 секунд
   (переход A2DP → HFP занимает своё время). Запись не начнётся, о причине
   придёт уведомление — повторный старт через пару секунд обычно проходит.
+- После падения или неудачного сведения дорожки остаются в
+  `~/Library/Application Support/SyncRec/tmp/<uuid>/`. Сам SyncRec их не
+  удаляет и напоминает о них при каждом запуске. Обе дорожки начинаются с
+  одного момента. Собрать дорожку в обычный файл, потом папку можно удалить:
+
+  ```
+  afconvert -f m4af -d aac mic.caf mic.m4a
+  ```
+- Временные дорожки пишутся без сжатия, около 700 МБ на час записи. После
+  сведения удаляются.
 - Если после смены подписи или бандла разрешения запутались:
 
   ```

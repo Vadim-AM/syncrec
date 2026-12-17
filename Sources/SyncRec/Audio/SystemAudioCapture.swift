@@ -1,6 +1,5 @@
 import AudioToolbox
 import AVFoundation
-import os
 import CoreAudio
 
 /// Captures all system audio output via a Core Audio process tap into a
@@ -33,8 +32,8 @@ final class SystemAudioCapture: @unchecked Sendable {
     }
 
     var onLevel: ((Float) -> Void)?
-    var onFirstBuffer: ((Date) -> Void)?
     var onFailure: ((Error) -> Void)?
+    var onWriteFailure: ((Error) -> Void)?
 
     private let logger = Log.logger("SystemAudioCapture")
     // Own serial queue for the IO block — a nil queue silently fails to
@@ -50,64 +49,29 @@ final class SystemAudioCapture: @unchecked Sendable {
     private var tapFormat: AVAudioFormat?
 
     private var writer: CAFWriter?
-    private var fileURL: URL?
+    private var makeWriter: (() throws -> CAFWriter)?
     private let resampler = StreamResampler()
     private let levelMeter = LevelMeter()
     private let silenceDetector = SilenceDetector()
 
-    // `everReportedFirstBuffer` gates onFirstBuffer to fire exactly once per
-    // capture lifetime (the controller uses it to align tracks — refiring it
-    // after a mid-session rebuild would corrupt that alignment).
-    // `attemptProducedBuffer` resets on every start()/rebuild() attempt and
-    // drives the watchdog, independent of whether an earlier attempt ever
-    // succeeded.
-    /// Момент последнего буфера от IOProc. Единственный надёжный признак
-    /// живого тапа: пока он жив, буферы идут ~10 раз в секунду ВНЕ
-    /// зависимости от того, звучит ли что-нибудь — молчащий Discord отдаёт
-    /// цифровые нули, но отдаёт их исправно. Мёртвый тап перестаёт вызывать
-    /// IOProc вовсе, и отличить одно от другого по содержимому сэмплов
-    /// нельзя в принципе (чем и объяснялись 383 ложные тревоги за 11 дней).
-    ///
-    /// `OSAllocatedUnfairLock` вместо NSLock: сюда пишут из аудио-потока.
-    private let lastBufferClock = OSAllocatedUnfairLock<Date?>(initialState: nil)
+    /// Обнуляется с каждой попыткой захвата: nil — эта ещё ничего не отдала.
+    private let clock = BufferClock()
+    var secondsSinceLastBuffer: TimeInterval? { clock.secondsSinceLast }
 
-    /// Сколько прошло с последнего буфера; nil — тап ещё ничего не отдавал.
-    var secondsSinceLastBuffer: TimeInterval? {
-        lastBufferClock.withLock { last in
-            last.map { Date().timeIntervalSince($0) }
-        }
-    }
-
-    private var everReportedFirstBuffer = false
-    private var attemptProducedBuffer = false
-    private var watchdogFired = false
     private var loggedBufferShape = false
+    /// Таймер «попытка не отдала ни одного буфера». Живёт ровно одну попытку.
+    private var watchdog: DispatchWorkItem?
 
     private(set) var isRunning = false
 
     var isSuspectedSilent: Bool { silenceDetector.isSuspectedSilent }
 
-    /// Fired when the system channel has been digitally silent long enough to
-    /// be worth telling the person about, and again when sound returns. The
-    /// controller turns the first into a notification: during a call nobody
-    /// watches the menu bar, and a dead tap is otherwise indistinguishable
-    /// from a quiet moment until the recording is over.
-    var onSilenceStarted: (@Sendable () -> Void)? {
-        get { silenceDetector.onSilenceStarted }
-        set { silenceDetector.onSilenceStarted = newValue }
-    }
-
-    var onSilenceEnded: (@Sendable () -> Void)? {
-        get { silenceDetector.onSilenceEnded }
-        set { silenceDetector.onSilenceEnded = newValue }
-    }
-
     // MARK: - Public API (asynchronous, never blocks the caller)
 
-    func startAsync(writingTo url: URL, completion: @escaping @Sendable (Result<Void, Error>) -> Void) {
+    func startAsync(writingTo url: URL, origin: TimeInterval, completion: @escaping @Sendable (Result<Void, Error>) -> Void) {
         controlQueue.async { [self] in
             do {
-                try startLocked(writingTo: url)
+                try startLocked(writingTo: url, origin: origin)
                 completion(.success(()))
             } catch {
                 completion(.failure(error))
@@ -142,15 +106,14 @@ final class SystemAudioCapture: @unchecked Sendable {
 
     // MARK: - Control-queue internals
 
-    private func startLocked(writingTo url: URL) throws {
+    private func startLocked(writingTo url: URL, origin: TimeInterval) throws {
         guard !isRunning else { return }
-        everReportedFirstBuffer = false
-        attemptProducedBuffer = false
-        watchdogFired = false
         loggedBufferShape = false
-        fileURL = url
-
-        writer = try CAFWriter(url: url)
+        let makeWriter = { [weak self] in
+            try CAFWriter(url: url, origin: origin) { self?.onWriteFailure?($0) }
+        }
+        self.makeWriter = makeWriter
+        writer = try makeWriter()
 
         do {
             try setupTapAndAggregate()
@@ -168,19 +131,15 @@ final class SystemAudioCapture: @unchecked Sendable {
     /// Tears down the tap/aggregate and rebuilds them against the current
     /// default output device — used when `DeviceMonitor` reports the output
     /// route changed. The `.caf` writer is NOT recreated: the same file keeps
-    /// being appended to, so a successful retry just resumes writing (any gap
-    /// while down is accepted, not padded).
+    /// being appended to, and `CAFWriter` pads the downtime with silence.
     private func rebuildLocked() throws {
         teardownAudioObjects()
-        attemptProducedBuffer = false
-        watchdogFired = false
-        lastBufferClock.withLock { $0 = nil }
         // If the original start() failed, it closed the writer on its way
         // out — recreate it here so a successful rebuild actually writes
         // audio again, and mark the capture running so a later stop() tears
         // the tap down instead of leaking it past the recording session.
-        if writer == nil, let fileURL {
-            writer = try CAFWriter(url: fileURL)
+        if writer == nil {
+            writer = try makeWriter?()
         }
         // Откат при частичном отказе — как в startLocked. Без него тап,
         // созданный до падения на агрегате, оставался жить: stopLocked
@@ -204,7 +163,6 @@ final class SystemAudioCapture: @unchecked Sendable {
         teardownAudioObjects()
         writer?.close()
         writer = nil
-        lastBufferClock.withLock { $0 = nil }
     }
 
     // MARK: - Setup
@@ -265,21 +223,10 @@ final class SystemAudioCapture: @unchecked Sendable {
         guard status == noErr else { throw CaptureError.aggregateCreationFailed(status) }
         aggregateID = newAggregateID
 
-        // Частота агрегата задаётся явно, а формат тапа перечитывается после
-        // этого.
-        //
-        // Иначе бывает так: тап рапортует 48 кГц, а данные идут с частотой
-        // sub-device — Bluetooth-гарнитура в режиме звонка работает на 24 кГц.
-        // За секунду реального времени приходит вдвое меньше кадров, чем
-        // заявлено, и час разговора записывается как полчаса: голоса выше,
-        // речь быстрее, дорожка обрывается на середине. Замерено на четырёх
-        // записях подряд 18-19.08, отношение длин ровно 2.0; вмешательств в
-        // захват при этом не было ни одного, так что дело не в пересборках.
+        // Тап рапортует 48 кГц, а темп данных задаёт устройство вывода:
+        // Bluetooth-гарнитура в режиме звонка отдаёт 24 кГц. Верим агрегату.
         let actualRate = aggregateSampleRate(fallback: format.sampleRate)
         if abs(actualRate - format.sampleRate) > 1 {
-            // Агрегат не принял запрошенную частоту — верим ему, а не тапу:
-            // темп данных задаёт устройство. Ресемплер приведёт что угодно
-            // к 48 кГц моно.
             var alignedASBD = asbd
             alignedASBD.mSampleRate = actualRate
             if let alignedFormat = AVAudioFormat(streamDescription: &alignedASBD) {
@@ -297,12 +244,8 @@ final class SystemAudioCapture: @unchecked Sendable {
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
-        // ⛔ Частоту агрегата здесь НЕ задаём. Пробовали 19.08
-        // (AudioObjectSetPropertyData на kAudioDevicePropertyNominalSampleRate):
-        // устройство после этого перестаёт отдавать буферы вообще, watchdog
-        // убивает захват через 2 секунды, пересборка ставит новый watchdog —
-        // и так по кругу каждые 2 секунды всю запись. Канал собеседников
-        // выходил пустым. Только читаем.
+        // ⛔ Только читаем. После записи в kAudioDevicePropertyNominalSampleRate
+        // агрегат перестаёт отдавать буферы совсем.
         let size = UInt32(MemoryLayout<Double>.size)
         var actual: Double = 0
         var actualSize = size
@@ -317,8 +260,8 @@ final class SystemAudioCapture: @unchecked Sendable {
         guard let tapFormat else { throw CaptureError.tapFormatUnreadable(noErr) }
 
         var newProcID: AudioDeviceIOProcID?
-        let status = AudioDeviceCreateIOProcIDWithBlock(&newProcID, aggregateID, ioQueue) { [weak self] _, inInputData, _, _, _ in
-            self?.handleIO(inInputData, format: tapFormat)
+        let status = AudioDeviceCreateIOProcIDWithBlock(&newProcID, aggregateID, ioQueue) { [weak self] _, inInputData, inInputTime, _, _ in
+            self?.handleIO(inInputData, at: inInputTime.pointee, format: tapFormat)
         }
         guard status == noErr, let newProcID else { throw CaptureError.ioProcCreationFailed(status) }
         ioProcID = newProcID
@@ -330,16 +273,15 @@ final class SystemAudioCapture: @unchecked Sendable {
         // stuck (seen with some Bluetooth outputs) — surface it as a failure
         // so the controller's retry/backoff cycle can try again, instead of
         // hanging silently forever.
-        ioQueue.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-            guard let self else { return }
-            if !self.attemptProducedBuffer && !self.watchdogFired {
-                self.watchdogFired = true
-                self.onFailure?(CaptureError.watchdogTimeout)
-            }
+        let watchdog = DispatchWorkItem { [weak self] in
+            guard let self, self.secondsSinceLastBuffer == nil else { return }
+            self.onFailure?(CaptureError.watchdogTimeout)
         }
+        self.watchdog = watchdog
+        ioQueue.asyncAfter(deadline: .now() + 2.0, execute: watchdog)
     }
 
-    private func handleIO(_ inInputData: UnsafePointer<AudioBufferList>, format: AVAudioFormat) {
+    private func handleIO(_ inInputData: UnsafePointer<AudioBufferList>, at time: AudioTimeStamp, format: AVAudioFormat) {
         guard let buffer = AVAudioPCMBuffer(pcmFormat: format, bufferListNoCopy: inInputData, deallocator: nil) else {
             return
         }
@@ -358,21 +300,17 @@ final class SystemAudioCapture: @unchecked Sendable {
                 + " формат=\(Int(asbd.mSampleRate))Гц/\(asbd.mChannelsPerFrame)кан"
                 + " bytesPerFrame=\(asbd.mBytesPerFrame)"
                 + " interleaved=\(format.isInterleaved)"
+                + " метка_времени=\(time.mFlags.contains(.hostTimeValid))"
             Log.file("system", "буфер тапа: " + shape)
         }
 
-        attemptProducedBuffer = true
-        lastBufferClock.withLock { $0 = Date() }
-        if !everReportedFirstBuffer {
-            everReportedFirstBuffer = true
-            onFirstBuffer?(Date())
-        }
-
+        clock.tick()
         guard let resampled = resampler.resample(buffer) else { return }
         levelMeter.update(with: resampled)
         silenceDetector.observe(resampled)
         onLevel?(levelMeter.currentLevel)
-        writer?.write(resampled)
+        let hostTime = time.mFlags.contains(.hostTimeValid) ? time.mHostTime : mach_absolute_time()
+        writer?.write(resampled, hostTime: hostTime)
     }
 
     // MARK: - Teardown
@@ -380,6 +318,8 @@ final class SystemAudioCapture: @unchecked Sendable {
     /// Shared by stop() and rebuild(). Order matters: Stop before destroying
     /// the IO proc, aggregate before the tap it wraps.
     private func teardownAudioObjects() {
+        watchdog?.cancel()
+        watchdog = nil
         if #available(macOS 14.4, *) {
             if let ioProcID {
                 let stopStatus = AudioDeviceStop(aggregateID, ioProcID)
@@ -409,6 +349,7 @@ final class SystemAudioCapture: @unchecked Sendable {
                 }
             }
         }
+        clock.reset()
     }
 
     deinit {

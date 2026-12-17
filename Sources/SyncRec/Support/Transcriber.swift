@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Runs native whisper.cpp transcription (`NativeWhisper`) on finished
@@ -6,8 +7,15 @@ import Foundation
 /// callbacks below. All callbacks fire off the transcriber's own serial
 /// queue — callers hop to MainActor themselves.
 final class Transcriber: @unchecked Sendable {
+    /// Одна встреча — один текст, сколько бы файлов ни дал режим записи.
+    private struct Job {
+        let audio: [URL]
+        let textURL: URL
+        var name: String { textURL.deletingPathExtension().lastPathComponent }
+    }
+
     private let queue = DispatchQueue(label: "com.syncrec.transcriber")
-    private var pending: [URL] = []
+    private var pending: [Job] = []
     private var isBusy = false
     private var lastReportedStatus: String?
     private let nativeWhisper = NativeWhisper()
@@ -19,7 +27,7 @@ final class Transcriber: @unchecked Sendable {
     /// <имя>… 42%", "<имя>: скачиваю модель распознавания… 12%"), или nil,
     /// если очередь пуста.
     var onStateChange: ((String?) -> Void)?
-    /// (аудио, txt) — задание завершилось успехом.
+    /// (первый аудиофайл, txt) — задание завершилось успехом.
     var onFinished: ((URL, URL) -> Void)?
     /// (аудио, краткая причина) — задание не удалось.
     var onFailed: ((URL, String) -> Void)?
@@ -30,20 +38,22 @@ final class Transcriber: @unchecked Sendable {
 
     enum DownloadError: Error, LocalizedError {
         case httpStatus(Int)
+        case checksumMismatch(String)
         case moveFailed(underlying: Error)
 
         var errorDescription: String? {
             switch self {
             case .httpStatus(let code): return "сервер ответил кодом \(code)"
+            case .checksumMismatch(let name): return "контрольная сумма \(name) не совпала, файл не установлен"
             case .moveFailed(let error): return "не удалось сохранить файл: \(error.localizedDescription)"
             }
         }
     }
 
-    func enqueue(url: URL) {
+    func enqueue(_ audio: [URL], textURL: URL) {
         queue.async { [weak self] in
             guard let self else { return }
-            self.pending.append(url)
+            self.pending.append(Job(audio: audio, textURL: textURL))
             self.startNextIfIdle()
         }
     }
@@ -64,12 +74,11 @@ final class Transcriber: @unchecked Sendable {
 
     private func startNextIfIdle() {
         guard !isBusy, !pending.isEmpty else { return }
-        let url = pending.removeFirst()
+        let job = pending.removeFirst()
         isBusy = true
-        let name = url.deletingPathExtension().lastPathComponent
-        reportStatus("Транскрибирую \(name)…")
+        reportStatus("Транскрибирую \(job.name)…")
         Task { [weak self] in
-            await self?.runJob(url: url, name: name)
+            await self?.run(job)
         }
     }
 
@@ -96,7 +105,9 @@ final class Transcriber: @unchecked Sendable {
 
     // MARK: - One job
 
-    private func runJob(url: URL, name: String) async {
+    private func run(_ job: Job) async {
+        let url = job.audio[0]
+        let name = job.name
         let startedAt = Date()
         Log.file("transcribe", "start: \(url.lastPathComponent)")
 
@@ -111,14 +122,25 @@ final class Transcriber: @unchecked Sendable {
         }
 
         do {
-            let text = try await nativeWhisper.transcribe(url: url, language: Self.language) { [weak self] percent in
-                self?.queue.async { self?.reportStatus("Транскрибирую \(name)… \(percent)%") }
+            var parts: [String?] = []
+            for file in job.audio {
+                do {
+                    parts.append(try await nativeWhisper.transcribe(url: file, language: Self.language) { [weak self] percent in
+                        self?.queue.async { self?.reportStatus("Транскрибирую \(name)… \(percent)%") }
+                    })
+                } catch {
+                    // Сбой одной дорожки не должен стоить встрече всего текста.
+                    let isLastHope = file == job.audio.last && parts.allSatisfy { $0 == nil }
+                    guard !isLastHope, !nativeWhisper.isCancelled else { throw error }
+                    Log.file("transcribe", "\(file.lastPathComponent): \(error.localizedDescription)")
+                    onFailed?(file, error.localizedDescription)
+                    parts.append(nil)
+                }
             }
-            let txtURL = url.deletingLastPathComponent().appendingPathComponent("\(name).txt")
-            try text.write(to: txtURL, atomically: true, encoding: .utf8)
+            try Self.meetingText(parts).write(to: job.textURL, atomically: true, encoding: .utf8)
             let elapsed = Date().timeIntervalSince(startedAt)
             Log.file("transcribe", "finish: exit=ok elapsed=\(String(format: "%.1f", elapsed))s")
-            onFinished?(url, txtURL)
+            onFinished?(url, job.textURL)
         } catch {
             let elapsed = Date().timeIntervalSince(startedAt)
             logger.error("Transcription failed for \(url.lastPathComponent, privacy: .public): \(error, privacy: .public)")
@@ -126,6 +148,14 @@ final class Transcriber: @unchecked Sendable {
             onFailed?(url, error.localizedDescription)
         }
         finishJob()
+    }
+
+    /// В раздельном режиме дорожек две, и порядок у них всегда такой:
+    /// микрофон, затем собеседники.
+    static func meetingText(_ parts: [String?]) -> String {
+        let texts = parts.map { $0 ?? "(дорожка не распознана)" }
+        guard texts.count == 2 else { return texts.joined(separator: "\n\n") }
+        return zip(["Микрофон", "Собеседники"], texts).map { "\($0):\n\($1)" }.joined(separator: "\n\n")
     }
 
     // MARK: - Model download
@@ -142,7 +172,7 @@ final class Transcriber: @unchecked Sendable {
         var downloadedSomething = false
         if !NativeWhisper.isModelInstalled {
             try await downloadModelFile(
-                sourceURL: URL(string: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/\(NativeWhisper.modelFileName)")!,
+                sourceURL: URL(string: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/\(NativeWhisper.modelFileName)")!,
                 destination: NativeWhisper.modelDownloadDestination,
                 reportingAs: name
             )
@@ -150,7 +180,7 @@ final class Transcriber: @unchecked Sendable {
         }
         if !NativeWhisper.isVadModelInstalled {
             try await downloadModelFile(
-                sourceURL: URL(string: "https://huggingface.co/ggml-org/whisper-vad/resolve/main/\(NativeWhisper.vadModelFileName)")!,
+                sourceURL: URL(string: "https://huggingface.co/ggml-org/whisper-vad/resolve/9ffd54a1e1ee413ddf265af9913beaf518d1639b/\(NativeWhisper.vadModelFileName)")!,
                 destination: NativeWhisper.vadModelDownloadDestination,
                 reportingAs: name
             )
@@ -158,6 +188,27 @@ final class Transcriber: @unchecked Sendable {
         }
         if downloadedSomething {
             onModelDownloaded?()
+        }
+    }
+
+    /// SHA-256 весов на закреплённых ревизиях: их разбирает нативный код, и
+    /// подменённый файл не должен до него дойти.
+    private static let checksums = [
+        "ggml-large-v3-turbo-q5_0.bin": "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
+        "ggml-silero-v5.1.2.bin": "29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf"
+    ]
+
+    /// Модель из `SYNCREC_WHISPER_MODEL` суммы не имеет и проходит без сверки.
+    static func verify(_ file: URL, as name: String) throws {
+        guard let expected = checksums[name] else { return }
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        var hash = SHA256()
+        while let chunk = try handle.read(upToCount: 4 << 20), !chunk.isEmpty {
+            hash.update(data: chunk)
+        }
+        guard hash.finalize().map({ String(format: "%02x", $0) }).joined() == expected else {
+            throw DownloadError.checksumMismatch(name)
         }
     }
 
@@ -192,9 +243,12 @@ final class Transcriber: @unchecked Sendable {
                 // this closure returns — the move has to happen in here, not
                 // after the continuation resumes and control returns below.
                 do {
+                    try Self.verify(location, as: destination.lastPathComponent)
                     try? FileManager.default.removeItem(at: destination) // stale partial from a previous failed attempt
                     try FileManager.default.moveItem(at: location, to: destination)
                     continuation.resume(returning: .success(()))
+                } catch let error as DownloadError {
+                    continuation.resume(returning: .failure(error))
                 } catch {
                     continuation.resume(returning: .failure(DownloadError.moveFailed(underlying: error)))
                 }
