@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import Foundation
 import Observation
 
@@ -73,16 +74,14 @@ final class RecordingController {
     // MARK: - Session state
 
     private var sessionStartedAt: Date?
-    private var micFirstBufferAt: Date?
-    private var systemFirstBufferAt: Date?
+    private var notifiedAboutWriteFailure = false
     private var sessionFolder: URL?
     private var sessionBaseName: String?
     private var elapsedTimer: Timer?
     private var levelTimer: Timer?
     private var rebuildAttempt = 0
-    /// Сколько раз пересобирали канал из-за тишины в этой сессии — чтобы не
-    /// уйти в бесконечный цикл, если звука действительно нет.
-    private var systemSilenceRebuilds = 0
+    private var micWatch = ChannelWatch()
+    private var systemWatch = ChannelWatch()
     private let rebuildBackoff: [TimeInterval] = [0, 0.5, 1, 2, 4]
 
     /// Whether the *current* recording session was started by `CallDetector`
@@ -99,19 +98,6 @@ final class RecordingController {
     private var pendingDetectedCallAppName: String?
 
     private let micLevelBox = LevelMeter()
-    /// Когда микрофон последний раз слышал что-то громче фона — единственный
-    /// доступный признак, отличающий «все молчат» от «системный канал умер».
-    /// С какого момента системный канал отдаёт цифровой ноль. Нужен второму
-    /// порогу: первый (человек говорит, а с той стороны ноль) ловит обрыв
-    /// быстро, но молчит, когда человек слушает — а слушает он половину
-    /// разговора.
-    /// Уведомление о неподнимающемся канале — один раз за сессию записи.
-    private var notifiedAboutSilence = false
-    /// Когда последний раз пересобирали системный захват. Проверка тишины
-    /// висит на таймере уровней, а он тикает десять раз в секунду: без этой
-    /// отметки лимит из трёх попыток выбирался за треть секунды, то есть три
-    /// пересборки подряд, ни одна из которых не успевала подняться.
-    private var lastSystemRebuildAt: Date?
     private let systemLevelBox = LevelMeter()
 
     init(settings: SettingsStore = SettingsStore()) {
@@ -135,9 +121,9 @@ final class RecordingController {
         phase = .starting
         lastError = nil
         isSuspectedSilent = false
-        systemSilenceRebuilds = 0
-        notifiedAboutSilence = false
-        lastSystemRebuildAt = nil
+        micWatch = ChannelWatch()
+        systemWatch = ChannelWatch()
+        notifiedAboutWriteFailure = false
         lastTranscriptURL = nil
         packState = .none
         disableSuddenTermination()
@@ -166,15 +152,15 @@ final class RecordingController {
         sessionFolder = folder
         sessionBaseName = FileNaming.uniqueBaseName(in: settings.effectiveDestinationFolder)
 
-        micFirstBufferAt = nil
-        systemFirstBufferAt = nil
         rebuildAttempt = 0
 
         let micURL = folder.appendingPathComponent("mic.caf")
         let systemURL = folder.appendingPathComponent("system.caf")
 
-        async let micStarted: Void = startMic(url: micURL)
-        async let systemStarted: Void = startSystem(url: systemURL)
+        // Общий ноль обеих дорожек: каждая ставит свои буферы от него.
+        let origin = AVAudioTime.seconds(forHostTime: mach_absolute_time())
+        async let micStarted: Void = startMic(url: micURL, origin: origin)
+        async let systemStarted: Void = startSystem(url: systemURL, origin: origin)
         _ = await (micStarted, systemStarted)
 
         // startMic() already bailed the whole session back to .idle on failure.
@@ -194,11 +180,11 @@ final class RecordingController {
         // giving up early costs the recording.
         let timeout: TimeInterval = 10.0
         let deadline = Date().addingTimeInterval(timeout)
-        while micFirstBufferAt == nil && phase == .starting && Date() < deadline {
+        while micCapture.secondsSinceLastBuffer == nil && phase == .starting && Date() < deadline {
             try? await Task.sleep(nanoseconds: 50_000_000)
         }
         guard phase == .starting else { return }
-        guard micFirstBufferAt != nil else {
+        guard micCapture.secondsSinceLastBuffer != nil else {
             Log.file("controller", "mic first buffer NOT confirmed within \(Int(timeout))s")
             lastError = "Микрофон не отдал звук за \(Int(timeout)) секунд — проверь, не занят ли он другим приложением"
             await teardownFailedStart()
@@ -226,7 +212,7 @@ final class RecordingController {
 
         phase = .finalizing
 
-        guard let sessionFolder, let sessionBaseName, let micFirstBufferAt else {
+        guard let sessionFolder, let sessionBaseName, micCapture.secondsSinceLastBuffer != nil else {
             // Nothing meaningful was captured (stopped within the first
             // buffer's latency) — drop the session quietly.
             if let sessionFolder {
@@ -239,16 +225,11 @@ final class RecordingController {
         }
 
         // The system track may never have come up (TCC denied, retries
-        // exhausted). Anchoring its offset to the mic's timestamp makes the
-        // empty/short system.caf read as plain silence — the mic take still
-        // gets saved instead of erroring out.
-        let systemAnchor = systemFirstBufferAt ?? micFirstBufferAt
-
+        // exhausted): its empty file reads as plain silence, the mic take
+        // still gets saved.
         let input = FinalizeInput(
             micURL: sessionFolder.appendingPathComponent("mic.caf"),
-            micFirstBufferAt: micFirstBufferAt,
             systemURL: sessionFolder.appendingPathComponent("system.caf"),
-            systemFirstBufferAt: systemAnchor,
             mode: settings.outputMode,
             destinationFolder: settings.effectiveDestinationFolder,
             baseName: sessionBaseName
@@ -360,10 +341,7 @@ final class RecordingController {
     }
 
     private func createSessionFolder() -> URL? {
-        let sessionID = UUID()
-        let folder = FileManager.default
-            .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("SyncRec/tmp/\(sessionID.uuidString)", isDirectory: true)
+        let folder = SessionLeftovers.folder.appendingPathComponent(UUID().uuidString, isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             return folder
@@ -373,11 +351,11 @@ final class RecordingController {
         }
     }
 
-    private func startMic(url: URL) async {
+    private func startMic(url: URL, origin: TimeInterval) async {
         let result = await withCompletionTimeout(seconds: 8, onTimeout: { [micCapture] in
             micCapture.forceDetachWriter()
         }) { complete in
-            micCapture.startAsync(writingTo: url, preferredDeviceUID: settings.micDeviceUID, completion: complete)
+            micCapture.startAsync(writingTo: url, origin: origin, preferredDeviceUID: settings.micDeviceUID, completion: complete)
         }
         if case .failure(let error) = result {
             Log.file("controller", "mic start FAILED: \(error.localizedDescription)")
@@ -391,11 +369,11 @@ final class RecordingController {
     /// System audio is non-essential: a setup failure here doesn't fail the
     /// whole session, it just goes straight into the same retry/backoff cycle
     /// DeviceMonitor drives — recording continues mic-only in the meantime.
-    private func startSystem(url: URL) async {
+    private func startSystem(url: URL, origin: TimeInterval) async {
         let result = await withCompletionTimeout(seconds: 8, onTimeout: { [systemCapture] in
             systemCapture.forceDetachWriter()
         }) { complete in
-            systemCapture.startAsync(writingTo: url, completion: complete)
+            systemCapture.startAsync(writingTo: url, origin: origin, completion: complete)
         }
         switch result {
         case .success:
@@ -473,8 +451,6 @@ final class RecordingController {
 
     private func resetSessionState() {
         sessionStartedAt = nil
-        micFirstBufferAt = nil
-        systemFirstBufferAt = nil
         sessionFolder = nil
         sessionBaseName = nil
         elapsed = 0
@@ -490,17 +466,8 @@ final class RecordingController {
     // MARK: - Callback wiring
 
     private func wireCallbacks() {
-        micCapture.onFirstBuffer = { [weak self] date in
-            Task { @MainActor in self?.micFirstBufferAt = date }
-        }
         micCapture.onLevel = { [weak self] level in
-            // Вызывается из аудио-потока на каждый буфер, поэтому здесь ровно
-            // одна дешёвая операция под своим локом. Раньше рядом стояло
-            // `Task { @MainActor in lastMicSoundAt = Date() }` для каждого
-            // буфера громче −45 dBFS — дюжина аллокаций в секунду прямо в
-            // real-time потоке. Значение это питало единственную проверку
-            // «человек говорит, а канал молчит», которой больше нет: обрыв
-            // тапа определяется по отсутствию буферов, а не по громкости.
+            // Аудио-поток, каждый буфер: только одна дешёвая операция под локом.
             self?.micLevelBox.setLevel(level)
         }
         micCapture.onFailure = { [weak self] error in
@@ -510,81 +477,48 @@ final class RecordingController {
             Task { @MainActor in self?.currentMicName = name }
         }
 
-        systemCapture.onFirstBuffer = { [weak self] date in
-            Task { @MainActor in
-                self?.systemFirstBufferAt = date
-                self?.systemAlive = true
-            }
-        }
         systemCapture.onLevel = { [weak self] level in
             self?.systemLevelBox.setLevel(level)
         }
         systemCapture.onFailure = { [weak self] error in
             Task { @MainActor in self?.handleSystemFailure(error) }
         }
-        // Цифровая тишина в канале — это ПОДСКАЗКА в интерфейсе, и только.
-        // Пересборку она больше не запускает: разбор живых записей показал,
-        // что ровные нули там 84% времени и это норма — Discord отдаёт
-        // цифровой ноль, пока говорит хозяин машины. Признак обрыва теперь
-        // другой, см. `evaluateSystemHealth()`.
-        systemCapture.onSilenceStarted = nil
-        systemCapture.onSilenceEnded = nil
+
+        let onWriteFailure: (Error) -> Void = { [weak self] error in
+            Task { @MainActor in self?.handleWriteFailure(error) }
+        }
+        micCapture.onWriteFailure = onWriteFailure
+        systemCapture.onWriteFailure = onWriteFailure
     }
 
-    /// Молчащий системный канал чинится, а не просто показывается.
-    ///
-    /// Записывать оба источника — то, ради чего это приложение и сделано,
-    /// поэтому потеря одного из них не «предупреждение», а отказ основной
-    /// функции. Живой случай 17.08: тап отдал цифровой ноль на восьмой минуте
-    /// шестнадцатиминутного созвона, запись продолжалась, файл рос, и половина
-    /// разговора превратилась в монолог — обнаружено уже по транскрипту.
-    ///
-    /// Признак обрыва — НЕ содержимое сэмплов. Разбор записи 25.08 показал,
-    /// что в канале собеседников 84% ровных нулей, и это совершенно нормально:
-    /// пока говоришь ты, с той стороны идёт цифровая тишина. Прежняя логика
-    /// читала её как смерть тапа и за 11 дней дала 383 тревоги и 124
-    /// пересборки на 25 записей — при том что 259 раз звук возвращался сам,
-    /// без всякого вмешательства, а после трёх пересборок подряд приходил
-    /// ещё через полминуты, то есть не благодаря им.
-    ///
-    /// Живой тап шлёт буферы примерно десять раз в секунду ВНЕ зависимости от
-    /// того, звучит ли что-нибудь. Мёртвый перестаёт вызывать IOProc вовсе.
-    /// Вот это и проверяем — признак однозначный, ложных срабатываний у него
-    /// нет по построению.
-    ///
-    /// Пересборка ограничена тремя попытками за сессию: если тап не
-    /// поднимается, бесконечно дёргать захват незачем.
+    /// Умолкший канал пересобирается сам. Человеку говорим, когда первая
+    /// попытка не помогла: посреди разговора в панель никто не смотрит.
+    private func evaluateMicHealth() {
+        guard phase == .recording, let silentFor = micCapture.secondsSinceLastBuffer else { return }
+        if micWatch.shouldRebuild(silentFor: silentFor) {
+            Log.file("mic", "буферов нет, попытка \(micWatch.attempts)")
+            micCapture.rebuildAsync()
+        }
+        if micWatch.shouldAlert(silentFor: silentFor) { notifier.notifyMicLost() }
+    }
+
+    /// Захват, который поднялся, но не отдал ни буфера, ведут его watchdog и
+    /// `scheduleSystemRebuild()`. Здесь — тот, что работал и умолк.
     private func evaluateSystemHealth() {
-        guard phase == .recording, systemAlive else { return }
-        // nil — тап ещё не отдал ни одного буфера; этот случай закрыт
-        /// собственным watchdog'ом захвата на старте, здесь он не наш.
-        guard let sinceLastBuffer = systemCapture.secondsSinceLastBuffer else { return }
-        guard sinceLastBuffer > Self.deadTapThreshold else { return }
-
-        let now = Date()
-        // Пересборки не чаще раза в 15 секунд: тап поднимается не мгновенно,
-        // и попытки, выпущенные подряд, проверяют не канал, а скорость
-        // таймера. Каждая из них к тому же рвёт запись.
-        if let last = lastSystemRebuildAt, now.timeIntervalSince(last) < 15 { return }
-        guard systemSilenceRebuilds < 3 else { return }
-
-        systemSilenceRebuilds += 1
-        lastSystemRebuildAt = now
-        Log.file("system", "тап молчит \(Int(sinceLastBuffer)) с (буферов нет) — пересобираю захват, попытка \(systemSilenceRebuilds)")
-        scheduleSystemRebuild()
-
-        // Говорим человеку только когда сами не справились: две пересборки
-        // подряд означают, что канал не поднимается и запись идёт без
-        // собеседников — вот это стоит его внимания посреди разговора.
-        if systemSilenceRebuilds >= 2, !notifiedAboutSilence {
-            notifiedAboutSilence = true
+        guard phase == .recording, let silentFor = systemCapture.secondsSinceLastBuffer else { return }
+        if silentFor < 1 {
+            systemAlive = true
+            rebuildAttempt = 0
+        }
+        if systemWatch.shouldRebuild(silentFor: silentFor) {
+            Log.file("system", "буферов нет, попытка \(systemWatch.attempts)")
+            scheduleSystemRebuild()
+        }
+        if systemWatch.shouldAlert(silentFor: silentFor) {
+            systemAlive = false
             notifier.notifySystemAudioSilent()
         }
     }
-
-    /// Пять секунд — это полсотни пропущенных буферов подряд. Живой тап такой
-    /// паузы не делает даже на переключении устройства вывода.
-    private static let deadTapThreshold: TimeInterval = 5
 
     private func wireTranscriber() {
         transcriber.onStateChange = { [weak self] status in
@@ -659,13 +593,23 @@ final class RecordingController {
     private func handleMicFailure(_ error: Error) {
         // Mic is the essential track — surface the error but leave the
         // decision to stop up to the user rather than forcing a hard stop.
-        logger.error("Mic failure mid-session: \(error, privacy: .public)")
+        Log.file("mic", "захват отказал: \(error.localizedDescription)")
         lastError = error.localizedDescription
+    }
+
+    /// Обычно это кончившееся место. Запись не останавливаем: что уже на диске,
+    /// останется, а место ещё можно освободить.
+    private func handleWriteFailure(_ error: Error) {
+        Log.file("controller", "дорожка не пишется: \(error.localizedDescription)")
+        lastError = error.localizedDescription
+        guard !notifiedAboutWriteFailure else { return }
+        notifiedAboutWriteFailure = true
+        notifier.notifyWriteFailed()
     }
 
     private func handleSystemFailure(_ error: Error) {
         guard phase == .recording || phase == .starting else { return }
-        logger.warning("System audio failure: \(error, privacy: .public)")
+        Log.file("system", "захват отказал: \(error.localizedDescription)")
         systemAlive = false
         scheduleSystemRebuild()
     }
@@ -683,8 +627,9 @@ final class RecordingController {
     private func scheduleSystemRebuild() {
         guard phase == .starting || phase == .recording else { return }
         guard rebuildAttempt < rebuildBackoff.count else {
-            logger.error("System audio rebuild exhausted retries, continuing mic-only")
+            Log.file("system", "захват не поднялся за \(rebuildBackoff.count) попыток, пишется только микрофон")
             systemAlive = false
+            if systemWatch.alertOnce() { notifier.notifySystemAudioSilent() }
             return
         }
         let delay = rebuildBackoff[rebuildAttempt]
@@ -698,10 +643,9 @@ final class RecordingController {
                     case .success:
                         // Setup succeeded — report the channel live again (the
                         // 2s watchdog flips it back via onFailure if no
-                        // buffers actually arrive) and restart the backoff
-                        // ladder from the top for any future incident.
+                        // buffers actually arrive). The backoff ladder restarts
+                        // only once buffers flow, see `evaluateSystemHealth()`.
                         self.systemAlive = true
-                        self.rebuildAttempt = 0
                     case .failure(let error):
                         self.logger.warning("System rebuild attempt \(self.rebuildAttempt) failed: \(error, privacy: .public)")
                         self.scheduleSystemRebuild()
@@ -797,8 +741,7 @@ final class RecordingController {
         systemLevel = systemLevelBox.currentLevel
         isSuspectedSilent = systemCapture.isSuspectedSilent
 
-        // Проверяем здоровье тапа на каждом тике: признак — отсутствие
-        // буферов, а оно наступает молча, без всякого события.
+        evaluateMicHealth()
         evaluateSystemHealth()
     }
 

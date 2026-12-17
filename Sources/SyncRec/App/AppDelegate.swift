@@ -76,43 +76,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, @preconcurrency UNUser
         runSmokeTestIfRequested()
     }
 
-    /// Времянки от сессий, которые не дошли до финализации.
-    ///
-    /// `.caf` пишется так, чтобы пережить падение процесса (каждый буфер
-    /// durable сразу), но подобрать эти файлы было некому: `SyncRec/tmp` не
-    /// читался нигде, и папки копились бессрочно — на момент ревью их лежало
-    /// четыре, ровно по числу крашей и оборванных стартов.
-    ///
-    /// Свежие не трогаем и говорим о них: там может быть единственная копия
-    /// разговора, а собрать её руками недолго —
-    /// `afconvert -f m4af -d aac mic.caf out.m4a`.
     private func sweepOrphanedSessions() {
-        let fm = FileManager.default
-        guard let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return }
-        let tmp = support.appendingPathComponent("SyncRec/tmp", isDirectory: true)
-        guard let entries = try? fm.contentsOfDirectory(
-            at: tmp, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]
-        ) else { return }
-
-        let cutoff = Date().addingTimeInterval(-24 * 60 * 60)
-        var recent: [URL] = []
-        var swept = 0
-        for entry in entries {
-            let modified = (try? entry.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
-            // Пустые папки удаляем независимо от возраста: в них нечего терять.
-            let payload = (try? fm.contentsOfDirectory(atPath: entry.path))?.isEmpty == false
-            if let modified, modified > cutoff, payload {
-                recent.append(entry)
-            } else {
-                try? fm.removeItem(at: entry)
-                swept += 1
-            }
+        let (removed, unfinished) = SessionLeftovers.sweep()
+        if removed > 0 || !unfinished.isEmpty {
+            Log.file("app", "времянки: удалено \(removed), осталось незавершённых \(unfinished.count)")
         }
-        if swept > 0 || !recent.isEmpty {
-            Log.file("app", "времянки: удалено \(swept), осталось незавершённых \(recent.count)")
-        }
-        if !recent.isEmpty {
-            controller.reportOrphanedSessions(count: recent.count, folder: tmp)
+        if !unfinished.isEmpty {
+            controller.reportOrphanedSessions(count: unfinished.count, folder: SessionLeftovers.folder)
         }
     }
 

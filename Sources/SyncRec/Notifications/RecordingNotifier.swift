@@ -92,6 +92,32 @@ final class RecordingNotifier: @unchecked Sendable {
         let content = UNMutableNotificationContent()
         content.title = "SyncRec — ошибка сохранения"
         content.body = body
+        content.categoryIdentifier = Self.savedCategoryIdentifier
+        content.userInfo = ["fileURL": micURL.path]
+        content.sound = .default
+
+        deliver(content: content, fallbackBody: body, fallbackURL: micURL)
+    }
+
+    /// Микрофон умолк посреди записи и не поднялся: пишутся только собеседники.
+    func notifyMicLost() {
+        let body = "Твой голос не пишется. Проверь микрофон, а лучше останови запись и начни новую."
+
+        let content = UNMutableNotificationContent()
+        content.title = "SyncRec — микрофон отказал"
+        content.body = body
+        content.sound = .default
+
+        deliver(content: content, fallbackBody: body, fallbackURL: nil)
+    }
+
+    /// Звук идёт, но дорожка не пишется на диск.
+    func notifyWriteFailed() {
+        let body = "Звук не пишется на диск. Проверь свободное место: час записи занимает около 700 МБ."
+
+        let content = UNMutableNotificationContent()
+        content.title = "SyncRec — ошибка записи"
+        content.body = body
         content.sound = .default
 
         deliver(content: content, fallbackBody: body, fallbackURL: nil)
@@ -113,16 +139,18 @@ final class RecordingNotifier: @unchecked Sendable {
         deliver(content: content, fallbackBody: reason, fallbackURL: nil)
     }
 
-    /// Найдены недособранные сессии от прошлого запуска.
+    /// Найдены недособранные записи. Напоминание приходит при каждом запуске,
+    /// пока папка лежит: само приложение её не удалит.
     func notifyOrphanedSessions(count: Int, folder: URL) {
         let body = count == 1
-            ? "Осталась незавершённая запись от прошлого запуска — исходники целы"
-            : "Осталось незавершённых записей: \(count) — исходники целы"
+            ? "Осталась незавершённая запись, исходники целы. Собери её или удали папку."
+            : "Незавершённых записей: \(count), исходники целы. Собери их или удали папки."
 
         let content = UNMutableNotificationContent()
         content.title = "SyncRec"
         content.body = body
-        content.userInfo = ["folder": folder.path]
+        content.categoryIdentifier = Self.savedCategoryIdentifier
+        content.userInfo = ["fileURL": folder.path]
 
         deliver(content: content, fallbackBody: body, fallbackURL: folder)
     }
@@ -291,12 +319,16 @@ final class RecordingNotifier: @unchecked Sendable {
         if let url {
             text += " — \(url.path)"
         }
-        let escaped = text.replacingOccurrences(of: "\"", with: "\\\"")
-        let script = "display notification \"\(escaped)\" with title \"SyncRec\""
 
+        // Текст — аргументом, а не внутрь скрипта: в нём бывает чужой вывод.
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", script]
+        process.arguments = [
+            "-e", "on run argv",
+            "-e", "display notification (item 1 of argv) with title \"SyncRec\"",
+            "-e", "end run",
+            "--", text
+        ]
         do {
             try process.run()
         } catch {

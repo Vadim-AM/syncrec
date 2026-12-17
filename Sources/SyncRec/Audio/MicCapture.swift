@@ -17,7 +17,6 @@ final class MicCapture: @unchecked Sendable {
         case audioUnitUnavailable
         case deviceBindFailed(OSStatus)
         case engineStartFailed(Error)
-        case rebuildLimitReached
         /// The device answered with a zero audio format — typically a
         /// Bluetooth headset that hasn't finished switching into call mode.
         case deviceNotReady(String)
@@ -32,30 +31,34 @@ final class MicCapture: @unchecked Sendable {
             case .deviceBindFailed(let status): return "Не удалось привязать устройство ввода (OSStatus \(status))"
             case .engineStartFailed(let error): return "Не удалось запустить аудио-движок: \(error.localizedDescription)"
             case .deviceNotReady(let name): return "Микрофон «\(name)» ещё не готов — подожди пару секунд и повтори"
-            case .rebuildLimitReached: return "Микрофонный тракт нестабилен (лимит пересозданий исчерпан)"
             case .tapRejected(let reason): return "Аудио-движок отклонил захват: \(reason)"
             }
         }
     }
 
     var onLevel: ((Float) -> Void)?
-    var onFirstBuffer: ((Date) -> Void)?
     var onFailure: ((Error) -> Void)?
+    var onWriteFailure: ((Error) -> Void)?
     var onDeviceResolved: ((String) -> Void)?
 
     private let logger = Log.logger("MicCapture")
     private let workQueue = DispatchQueue(label: "com.syncrec.mic.work")
 
-    private var engine = AVAudioEngine()
+    /// Один на всё время: новый при подключённом Bluetooth поднимается около
+    /// шести секунд, а прежний — сразу, в том числе на другом устройстве.
+    private let engine = AVAudioEngine()
     private var writer: CAFWriter?
     private let resampler = StreamResampler()
     private let levelMeter = LevelMeter()
 
     private var preferredDeviceUID: String?
-    private var everReportedFirstBuffer = false
     private var configChangeObserver: NSObjectProtocol?
-    private var rebuildsThisSession = 0
-    private let maxRebuildsPerSession = 3
+    private var restartsOnConfigChange = 0
+    private var attachedAt: TimeInterval = 0
+
+    /// Обнуляется с каждой записью: nil — эта ещё не отдала ни одного буфера.
+    private let clock = BufferClock()
+    var secondsSinceLastBuffer: TimeInterval? { clock.secondsSinceLast }
 
     private let stateLock = NSLock()
     private var _isRunning = false
@@ -69,19 +72,20 @@ final class MicCapture: @unchecked Sendable {
 
     func startAsync(
         writingTo url: URL,
+        origin: TimeInterval,
         preferredDeviceUID: String?,
         completion: @escaping @Sendable (Result<Void, Error>) -> Void
     ) {
+        clock.reset()
         workQueue.async { [self] in
             guard !isRunning else {
                 completion(.success(()))
                 return
             }
             self.preferredDeviceUID = preferredDeviceUID
-            everReportedFirstBuffer = false
-            rebuildsThisSession = 0
+            restartsOnConfigChange = 0
             do {
-                writer = try CAFWriter(url: url)
+                writer = try CAFWriter(url: url, origin: origin) { [weak self] in self?.onWriteFailure?($0) }
                 try attachEngine()
             } catch {
                 writer?.close()
@@ -99,6 +103,15 @@ final class MicCapture: @unchecked Sendable {
         workQueue.async { [self] in
             teardown()
             completion()
+        }
+    }
+
+    /// Пересобирает захват на том же файле: микрофон перестал отдавать буферы.
+    func rebuildAsync() {
+        workQueue.async { [self] in
+            // Пока запрос ждал очереди, захват мог подняться другой пересборкой.
+            guard ProcessInfo.processInfo.systemUptime - attachedAt > 5 else { return }
+            rebuildEngine()
         }
     }
 
@@ -175,6 +188,24 @@ final class MicCapture: @unchecked Sendable {
             UInt32(MemoryLayout<AudioDeviceID>.size)
         )
         guard status == noErr else { throw CaptureError.deviceBindFailed(status) }
+        matchOutputFormat(of: audioUnit)
+    }
+
+    /// После смены устройства выход узла остаётся в прежнем формате. Частоты
+    /// входа и выхода обязаны совпасть, иначе `engine.start()` отвечает -10868.
+    private func matchOutputFormat(of audioUnit: AudioUnit) {
+        var hardware = AudioStreamBasicDescription()
+        var output = AudioStreamBasicDescription()
+        var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        guard AudioUnitGetProperty(audioUnit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 1, &hardware, &size) == noErr,
+              AudioUnitGetProperty(audioUnit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 1, &output, &size) == noErr,
+              hardware.mSampleRate > 0 else { return }
+        output.mSampleRate = hardware.mSampleRate
+        output.mChannelsPerFrame = hardware.mChannelsPerFrame
+        let status = AudioUnitSetProperty(audioUnit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 1, &output, size)
+        if status != noErr {
+            Log.file("mic", "формат входного узла не задан (OSStatus \(status))")
+        }
     }
 
     private func attachEngine() throws {
@@ -206,8 +237,8 @@ final class MicCapture: @unchecked Sendable {
         // бросает не только отсюда. Без него исключение уходит в
         // std::terminate и убивает процесс вместе с недописанной встречей.
         if let error = SyncRecCatchException({
-            input.installTap(onBus: 0, bufferSize: 4096, format: nil) { [weak self] buffer, _ in
-                self?.handleBuffer(buffer)
+            input.installTap(onBus: 0, bufferSize: 4096, format: nil) { [weak self] buffer, time in
+                self?.handleBuffer(buffer, at: time)
             }
         }) {
             Log.file("mic", "installTap отклонён: \(error.localizedDescription)")
@@ -232,19 +263,17 @@ final class MicCapture: @unchecked Sendable {
         // закрывает файловый дескриптор, и раньше этот вызов стоял ровно
         // между чтением формата и installTap — то есть сам растягивал окно
         // гонки, из-за которой приложение и падало.
+        attachedAt = ProcessInfo.processInfo.systemUptime
         Log.file("mic", "устройство: \(deviceName)")
         onDeviceResolved?(deviceName)
     }
 
-    private func handleBuffer(_ buffer: AVAudioPCMBuffer) {
-        if !everReportedFirstBuffer {
-            everReportedFirstBuffer = true
-            onFirstBuffer?(Date())
-        }
+    private func handleBuffer(_ buffer: AVAudioPCMBuffer, at time: AVAudioTime) {
+        clock.tick()
         guard let resampled = resampler.resample(buffer) else { return }
         levelMeter.update(with: resampled)
         onLevel?(levelMeter.currentLevel)
-        writer?.write(resampled)
+        writer?.write(resampled, hostTime: time.isHostTimeValid ? time.hostTime : mach_absolute_time())
     }
 
     // MARK: - Reconfiguration
@@ -255,7 +284,7 @@ final class MicCapture: @unchecked Sendable {
             object: engine,
             queue: nil
         ) { [weak self] _ in
-            self?.workQueue.async { self?.rebuildEngine() }
+            self?.workQueue.async { self?.handleConfigurationChange() }
         }
     }
 
@@ -266,42 +295,24 @@ final class MicCapture: @unchecked Sendable {
         }
     }
 
-    /// Route changed under us (device unplugged, sample rate renegotiated).
-    /// AVAudioEngine instances can't be restarted after such a change —
-    /// reusing one crashes in `installTapOnBus` — so this builds a fresh
-    /// engine, re-resolves the device and reinstalls the tap on the SAME
-    /// CAFWriter (the file keeps growing, it isn't recreated).
+    /// Движок останавливается сам, когда меняется состав устройств, — в том числе
+    /// от нашего же агрегата для системного звука, прямо на старте записи.
+    private func handleConfigurationChange() {
+        guard isRunning, !engine.isRunning, restartsOnConfigChange < 3 else { return }
+        restartsOnConfigChange += 1
+        Log.file("mic", "движок остановился сам")
+        rebuildEngine()
+    }
+
+    /// Заново выбирает устройство и ставит тап; файл дорожки остаётся прежним.
     private func rebuildEngine() {
         guard isRunning else { return }
-        // Never "repair" an engine that hasn't produced a single buffer: a
-        // config change during a wedged start (TCC grant out of sync) would
-        // just wedge another engine.start() on the same HAL mutex.
-        guard everReportedFirstBuffer else {
-            logger.warning("Config change before first mic buffer — skipping rebuild")
-            return
-        }
-        guard rebuildsThisSession < maxRebuildsPerSession else {
-            logger.error("Mic rebuild limit (\(self.maxRebuildsPerSession)) reached, giving up for this session")
-            onFailure?(CaptureError.rebuildLimitReached)
-            return
-        }
-        rebuildsThisSession += 1
-        logger.notice("Audio engine configuration changed, rebuilding (attempt \(self.rebuildsThisSession))")
-
-        // `object:` in addObserver is captured by value at registration time,
-        // so it still points at the discarded engine after we swap it below —
-        // re-subscribe against the new instance or future notifications are
-        // silently dropped.
-        removeConfigurationObserver()
+        Log.file("mic", "пересборка захвата")
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
-        engine = AVAudioEngine()
-
         do {
             try attachEngine()
-            observeConfigurationChanges()
         } catch {
-            logger.error("Mic rebuild failed: \(error, privacy: .public)")
             onFailure?(error)
         }
     }
